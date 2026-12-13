@@ -5,6 +5,7 @@ const fs = require("fs");
 const path = require("path");
 const crypto = require("crypto");
 const zlib = require("zlib");
+const { pipeline } = require("stream");
 const dns = require("dns");
 const net = require("net");
 const { createQwenImages } = require("./qwen-images");
@@ -584,7 +585,7 @@ function serveStatic(req, res, route) {
   const target = route === "/" ? "/index.html" : route;
   const type = target === "/index.html" ? "text/html" : target === "/worlds-index.js" ? "application/javascript" :
     target === "/styles.css" ? "text/css" :
-    /^\/js\/[a-z0-9_-]+\.js$/i.test(target) ? "application/javascript" :
+    /^\/js\/[a-z0-9_/-]+\.js$/i.test(target) ? "application/javascript" :
     /^\/vendor\/[a-z0-9._-]+\.js$/i.test(target) ? "application/javascript" :
     /^\/vendor\/[a-z0-9._-]+\.wasm$/i.test(target) ? "application/wasm" :
     /^\/models\/[a-z0-9._/-]+\.(?:json|txt)$/i.test(target) ? "application/json" :
@@ -596,24 +597,37 @@ function serveStatic(req, res, route) {
     /^\/worlds_data\/daomuhua-\d{3}\.(?:jpe?g|png|gif|webp)$/.test(target)
       ? "image/"+(target.endsWith(".jpg") ? "jpeg" : path.extname(target).slice(1)) : null;
   if (!type) { res.writeHead(404); return res.end("Not Found"); }
-  fs.readFile(path.join(ROOT, target), (err, data) => {
-    if (err) { res.writeHead(404); return res.end("Not Found"); }
-    const textual = !/\.(?:wasm|onnx)$/i.test(target);
+  const file = path.join(ROOT, target);
+  fs.stat(file, (err, stat) => {
+    if (err || !stat.isFile()) { res.writeHead(404); return res.end("Not Found"); }
+    const textual = /^(text\/|application\/(javascript|json)$)/.test(type);
+    const etag = 'W/"' + stat.size + '-' + stat.mtimeMs + '-' + stat.ctimeMs + '"';
     const headers = {
       "Content-Type": type + (textual ? "; charset=utf-8" : ""),
       "Cache-Control": "no-cache",
+      "ETag": etag,
       "Vary": "Accept-Encoding",
       "X-Content-Type-Options": "nosniff"
     };
-    const finish = (body, gzip) => {
-      if (gzip) headers["Content-Encoding"] = "gzip";
-      headers["Content-Length"] = body.length;
-      res.writeHead(200, headers);
-      res.end(req.method === "HEAD" ? undefined : body);
-    };
-    if (/\bgzip\b/.test(req.headers["accept-encoding"] || "") && data.length > 1024) {
-      zlib.gzip(data, (error, compressed) => finish(error ? data : compressed, !error));
-    } else finish(data, false);
+    const validators = (req.headers["if-none-match"] || "").split(",");
+    if (validators.some(v => v.trim() === "*" || v.trim().replace(/^W\//, "") === etag.slice(2))) {
+      res.writeHead(304, headers);
+      return res.end();
+    }
+    const gzip = (textual || type === "application/wasm") && stat.size > 1024 &&
+      (req.headers["accept-encoding"] || "").split(",").some(value => {
+        const match = /^gzip(?:\s*;\s*q=([\d.]+))?$/i.exec(value.trim());
+        return match && (match[1] === undefined || Number(match[1]) > 0);
+      });
+    if (gzip) headers["Content-Encoding"] = "gzip";
+    else headers["Content-Length"] = stat.size;
+    res.writeHead(200, headers);
+    if (req.method === "HEAD") return res.end();
+    const source = fs.createReadStream(file);
+    const streams = gzip ? [source, zlib.createGzip({level: 3})] : [source];
+    pipeline(...streams, res, error => {
+      if (error && !res.destroyed) res.destroy(error);
+    });
   });
 }
 

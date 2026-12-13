@@ -7,7 +7,7 @@ const BACKUP_IMAGE_DATA = /^data:image\/(?:png|jpeg|webp|gif);base64,[A-Za-z0-9+
 const isBackupObject = value=>value!==null && typeof value==="object" && !Array.isArray(value);
 
 function backupImageKeys(state){
-  return [state.avatarKey,state.sceneImageKey,...(state.cast||[]).map(c=>c?.avatarKey),
+  return [state.avatarKey,state.sceneImageKey,state.backgroundKey,...(state.cast||[]).map(c=>c?.avatarKey),
     ...(state.log||[]).filter(entry=>entry?.t==="image").map(entry=>entry.key)]
     .filter(key=>typeof key==="string" && key);
 }
@@ -17,6 +17,7 @@ function removeMissingBackupImages(states,images){
   for(const state of states){
     if(missing.has(state.avatarKey)) delete state.avatarKey;
     if(missing.has(state.sceneImageKey)) delete state.sceneImageKey;
+    if(missing.has(state.backgroundKey)) delete state.backgroundKey;
     for(const c of (state.cast||[])) if(missing.has(c?.avatarKey)) delete c.avatarKey;
     state.log = (state.log||[]).filter(entry=>entry?.t!=="image" || !missing.has(entry.key));
     delete state.imageData;
@@ -58,6 +59,7 @@ async function collectJourneyBackup(id){
   const states = [save,...Object.values(snapshots)];
   const images = Object.assign(Object.create(null),...states.map(state=>state.imageData||{}));
   const imageKeys = new Set(states.flatMap(backupImageKeys));
+  if(world.backgroundKey) imageKeys.add(world.backgroundKey);
   if(imageKeys.size){
     const db = await imageDb();
     await tavernDbStore(db,"images","readonly",store=>{
@@ -68,6 +70,7 @@ async function collectJourneyBackup(id){
     });
   }
   const missingImageCount = removeMissingBackupImages(states,images);
+  if(world.backgroundKey && !images[world.backgroundKey]) delete world.backgroundKey;
   const db = await tavernDbOpen();
   const [events,memories] = await Promise.all([readBackupRecords(db,"events",id),readBackupRecords(db,"memories",id)]);
   return {format:TAVERN_BACKUP_FORMAT,version:1,world,save,snapshots,images,events,memories,missingImageCount};
@@ -94,6 +97,7 @@ function parseJourneyBackup(text){
     save.timelineId = "main";
     save.timelines = [{...active,id:"main",parentId:null,branchTurn:0,name:active?.name||"主线"}];
     const missingImageCount = removeMissingBackupImages([save],images);
+    if(world.backgroundKey && !images[world.backgroundKey]) delete world.backgroundKey;
     data = {format:TAVERN_BACKUP_FORMAT,version:1,world,save,images,snapshots:{},events:[],memories:[],
       legacy:true,missingImageCount};
   }
@@ -148,6 +152,7 @@ async function restoreJourneyBackup(data){
     state.worldName = name;
     if(state.avatarKey) state.avatarKey = remapImage(state.avatarKey);
     if(state.sceneImageKey) state.sceneImageKey = remapImage(state.sceneImageKey);
+    if(state.backgroundKey) state.backgroundKey = remapImage(state.backgroundKey);
     for(const c of state.cast) if(c.avatarKey) c.avatarKey = remapImage(c.avatarKey);
     for(const entry of state.log) if(entry.t==="image") entry.key = remapImage(entry.key);
     delete state.imageData;
@@ -156,6 +161,7 @@ async function restoreJourneyBackup(data){
   const {text,...meta} = data.world;
   const world = {...meta,id,name,text:"",restoredBackup:true,turn:data.save.turn,scene:data.save.scene,
     finished:!!data.save.ending,savedAt:Date.now(),isBook:false};
+  if(world.backgroundKey) world.backgroundKey = remapImage(world.backgroundKey);
   delete world.bookId;
   let imageStore;
   const writtenKeys = [];

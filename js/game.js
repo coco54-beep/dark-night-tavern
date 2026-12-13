@@ -154,13 +154,46 @@ function restoreHiddenBooks(){
 }
 
 const IMAGE_CFG_KEY = "tavern_image_v1";
+const IMAGE_WORKFLOW_PRESETS = {
+  sdxl: {
+    "1": {class_type:"CheckpointLoaderSimple", inputs:{ckpt_name:"{{model}}"}},
+    "2": {class_type:"CLIPTextEncode", inputs:{text:"{{prompt}}", clip:["1",1]}},
+    "3": {class_type:"CLIPTextEncode", inputs:{text:"{{negative}}", clip:["1",1]}},
+    "4": {class_type:"EmptyLatentImage", inputs:{width:"{{width}}", height:"{{height}}", batch_size:1}},
+    "5": {class_type:"KSampler", inputs:{model:["1",0], positive:["2",0], negative:["3",0], latent_image:["4",0], seed:"{{seed}}", steps:25, cfg:7, sampler_name:"dpmpp_2m", scheduler:"karras", denoise:1}},
+    "6": {class_type:"VAEDecode", inputs:{samples:["5",0], vae:["1",2]}},
+    "7": {class_type:"SaveImage", inputs:{images:["6",0], filename_prefix:"Tavern"}}
+  },
+  sd15: {
+    "1": {class_type:"CheckpointLoaderSimple", inputs:{ckpt_name:"{{model}}"}},
+    "2": {class_type:"CLIPTextEncode", inputs:{text:"{{prompt}}", clip:["1",1]}},
+    "3": {class_type:"CLIPTextEncode", inputs:{text:"{{negative}}", clip:["1",1]}},
+    "4": {class_type:"EmptyLatentImage", inputs:{width:"{{width}}", height:"{{height}}", batch_size:1}},
+    "5": {class_type:"KSampler", inputs:{model:["1",0], positive:["2",0], negative:["3",0], latent_image:["4",0], seed:"{{seed}}", steps:25, cfg:7, sampler_name:"euler", scheduler:"normal", denoise:1}},
+    "6": {class_type:"VAEDecode", inputs:{samples:["5",0], vae:["1",2]}},
+    "7": {class_type:"SaveImage", inputs:{images:["6",0], filename_prefix:"Tavern"}}
+  },
+  flux: {
+    "1": {class_type:"UNETLoader", inputs:{unet_name:"{{model}}", weight_dtype:"default"}},
+    "2": {class_type:"DualCLIPLoader", inputs:{clip_name1:"clip_l.safetensors", clip_name2:"t5xxl_fp16.safetensors", type:"flux"}},
+    "3": {class_type:"VAELoader", inputs:{vae_name:"ae.safetensors"}},
+    "4": {class_type:"CLIPTextEncode", inputs:{text:"{{prompt}}", clip:["2",0]}},
+    "5": {class_type:"ConditioningZeroOut", inputs:{conditioning:["4",0]}},
+    "6": {class_type:"FluxGuidance", inputs:{conditioning:["4",0], guidance:3.5}},
+    "7": {class_type:"EmptyLatentImage", inputs:{width:"{{width}}", height:"{{height}}", batch_size:1}},
+    "8": {class_type:"KSampler", inputs:{model:["1",0], positive:["6",0], negative:["5",0], latent_image:["7",0], seed:"{{seed}}", steps:20, cfg:1, sampler_name:"euler", scheduler:"simple", denoise:1}},
+    "9": {class_type:"VAEDecode", inputs:{samples:["8",0], vae:["3",0]}},
+    "10": {class_type:"SaveImage", inputs:{images:["9",0], filename_prefix:"Tavern"}}
+  }
+};
 const IMG_NEG = "cartoon, anime, illustration, painting, 3d render, cgi, plastic skin, airbrushed, deformed, bad anatomy, extra fingers, text, watermark, logo, low quality, blurry";
 const SPECIES_EN = {"狗":"dog","犬":"dog","猫":"cat","狐狸":"fox","狐":"fox","狼":"wolf","乌鸦":"crow","蛇":"snake","马":"horse","虎":"tiger","外星人":"alien","机械":"robot","机器人":"robot","灵体":"spirit","兽人":"beastman","龙":"dragon","魔":"demon","人类":"person","人":"person"};
 function imageCfg(){
+  const native = globalThis.Capacitor?.isNativePlatform?.();
   const def = {enabled:false,
     address:"http://127.0.0.1:8189/qwen",
     model:QwenWorkflow.defaults.unet, user:"", pass:"",
-    steps:20, lora:false, llmPrompt:false,
+    steps:20, lora:false, llmPrompt:false, refs:true, refLimit:3, mode:"qwen", workflow:"", workflowAvatar:"",
     style:"photorealistic, cinematic soft light, natural skin texture, high detail, dark background"};
   try{
     const stored = JSON.parse(localStorage.getItem(IMAGE_CFG_KEY)||"{}") || {};
@@ -210,13 +243,16 @@ async function qwenResponse(response){
   }
   return response;
 }
-async function qwenGenerate(cfg,prompt,negative,kind,seed,signal,onSubmitted){
+async function qwenGenerate(cfg,prompt,negative,kind,seed,signal,onSubmitted,refs=[]){
   const base = qwenEndpoint(cfg);
   const headers = qwenHeaders(cfg);
   const models = {...QwenWorkflow.defaults,unet:cfg.model,steps:Number(cfg.steps)||QwenWorkflow.defaults.steps,useLora:cfg.lora===true};
+  const graph = cfg.mode==="generic"
+    ? genericWorkflowGraph(cfg,prompt,negative,kind,seed,refs)
+    : QwenWorkflow.create(prompt,negative,kind,seed,models,refs);
   const submitted = await qwenResponse(await qwenFetch(base+"/prompt",{
     method:"POST", headers:{...headers,"Content-Type":"application/json"},
-    body:JSON.stringify({prompt:QwenWorkflow.create(prompt,negative,kind,seed,models)}),signal
+    body:JSON.stringify({prompt:graph}),signal
   }));
   const {prompt_id:id} = await submitted.json();
   if(typeof id!=="string" || !id) throw new Error("ComfyUI 没有返回任务编号");
@@ -232,13 +268,16 @@ async function qwenGenerate(cfg,prompt,negative,kind,seed,signal,onSubmitted){
       if(signal?.aborted) throw error;
       const message = String(error?.message||"");
       if(/拒绝访问|未生成图片|生成失败/.test(message)) throw error;
-      if(++pollFailures >= 5) throw new Error("ComfyUI 仍在生成，请稍后重试");
+      if(++pollFailures >= 30) throw new Error("ComfyUI 长时间没有响应，请检查地址和网络后重试");
       continue;
     }
     pollFailures = 0;
     const entry = (await response.json())[id];
     if(!entry) continue;
-    const image = entry.outputs?.["8"]?.images?.[0];
+    let image = null;
+    for(const output of Object.values(entry.outputs||{})){
+      if(Array.isArray(output?.images) && output.images[0]){ image = output.images[0]; break; }
+    }
     if(!image){
       const failure = entry.status?.messages?.find(note=>note[0]==="execution_error")?.[1];
       const reason = String(failure?.exception_message || "").trim().split(/\r?\n/,1)[0].slice(0,180);
@@ -250,6 +289,151 @@ async function qwenGenerate(cfg,prompt,negative,kind,seed,signal,onSubmitted){
     return blobToDataURL(await result.blob());
   }
   throw new Error("等待 Qwen 生成超时");
+}
+function fillWorkflow(template,vars){
+  const fill = value => {
+    if(typeof value==="string"){
+      const exact = value.match(/^\{\{\s*([a-z0-9_]+)\s*\}\}$/i);
+      if(exact && Object.hasOwn(vars,exact[1])) return vars[exact[1]];
+      return value.replace(/\{\{\s*([a-z0-9_]+)\s*\}\}/gi,(match,key)=>
+        Object.hasOwn(vars,key) ? String(vars[key]) : match);
+    }
+    if(Array.isArray(value)) return value.map(fill);
+    if(value && typeof value==="object"){
+      return Object.fromEntries(Object.entries(value).map(([key,item])=>[key,fill(item)]));
+    }
+    return value;
+  };
+  return fill(template);
+}
+function genericWorkflowTemplate(cfg,kind){
+  if(kind==="scene"){
+    if(!cfg.workflow) throw new Error("请先在图像设置里填写剧情图工作流（API JSON）");
+    return {text:cfg.workflow,allowRefs:true};
+  }
+  if(!cfg.workflowAvatar) throw new Error("请先在图像设置里填写头像/背景工作流（API JSON，不带 {{refN}}）");
+  return {text:cfg.workflowAvatar,allowRefs:false};
+}
+function parseGenericWorkflow(text){
+  let template;
+  try{ template = JSON.parse(String(text||"")); }
+  catch(e){ throw new Error("通用工作流 JSON 无法解析"); }
+  if(!template || typeof template!=="object" || Array.isArray(template) || !Object.keys(template).length){
+    throw new Error("通用工作流必须是 ComfyUI API 格式的 JSON 对象");
+  }
+  return template;
+}
+function inspectWorkflow(text){
+  const graph = parseGenericWorkflow(text);
+  const placeholders = new Set();
+  const models = [];
+  const walk = value => {
+    if(typeof value==="string"){
+      for(const match of value.matchAll(/\{\{\s*([a-z0-9_]+)\s*\}\}/gi)) placeholders.add(match[1].toLowerCase());
+    }else if(Array.isArray(value)){
+      value.forEach(walk);
+    }else if(value && typeof value==="object"){
+      Object.values(value).forEach(walk);
+    }
+  };
+  walk(graph);
+  const loaderKeys = ["ckpt_name","unet_name","model_name","clip_name","clip_name1","clip_name2","vae_name","lora_name"];
+  for(const node of Object.values(graph)){
+    if(!node || typeof node!=="object") continue;
+    const inputs = node.inputs || {};
+    for(const key of loaderKeys){
+      if(typeof inputs[key]==="string") models.push(key+": "+inputs[key]);
+    }
+  }
+  const outputs = Object.values(graph)
+    .filter(node=>/save.*image|previewimage|saveanimated/i.test(node?.class_type||""))
+    .map(node=>node.class_type);
+  return {placeholders:[...placeholders],models:[...new Set(models)],outputs};
+}
+function genericWorkflowGraph(cfg,prompt,negative,kind,seed,refs){
+  let picked = genericWorkflowTemplate(cfg,kind);
+  let template = parseGenericWorkflow(picked.text);
+  if(!picked.allowRefs && /\{\{\s*ref\d+\s*\}\}/i.test(String(picked.text))){
+    throw new Error("头像/背景工作流不能包含 {{refN}} 参考图占位符");
+  }
+  if(kind==="scene" && picked.allowRefs && /\{\{\s*ref\d+\s*\}\}/i.test(String(picked.text)) && !(refs||[]).length){
+    if(cfg.workflowAvatar){
+      picked = {text:cfg.workflowAvatar,allowRefs:false};
+      template = parseGenericWorkflow(picked.text);
+      if(/\{\{\s*ref\d+\s*\}\}/i.test(String(picked.text))){
+        throw new Error("头像/背景工作流不能包含 {{refN}} 参考图占位符");
+      }
+    }else{
+      throw new Error("剧情图工作流需要参考图，但当前没有已生成的角色头像；请先生成头像，或填写头像/背景工作流作为无参考图回退");
+    }
+  }
+  const dimensions = kind==="avatar" ? [704,1024] : [1024,704];
+  const vars = {prompt,negative,seed,width:dimensions[0],height:dimensions[1],
+    steps:Number(cfg.steps)||20,cfg:1,model:cfg.model||"",sampler:"euler",scheduler:"simple"};
+  if(picked.allowRefs) (refs||[]).forEach((name,index)=>{ vars["ref"+(index+1)] = name; });
+  return fillWorkflow(template,vars);
+}
+function imageSupportsRefs(cfg){
+  if(cfg.mode!=="generic") return true;
+  return /\{\{\s*ref\d+\s*\}\}/i.test(String(cfg.workflow||""));
+}
+async function testGenericWorkflow(cfg,workflowText){
+  const graph = parseGenericWorkflow(workflowText);
+  const base = qwenEndpoint(cfg), headers = qwenHeaders(cfg);
+  for(const [id,node] of Object.entries(graph)){
+    if(!node || typeof node!=="object" || typeof node.class_type!=="string"){
+      throw new Error("节点 "+id+" 缺少 class_type");
+    }
+    const classType = node.class_type;
+    const response = await qwenFetch(base+"/object_info/"+encodeURIComponent(classType),{headers});
+    if(response.status===404) throw new Error("ComfyUI 没有节点 "+classType);
+    const info = (await (await qwenResponse(response)).json())[classType];
+    const required = info?.input?.required || {};
+    for(const [input,spec] of Object.entries(required)){
+      if(!/^(?:ckpt_name|unet_name|clip_name\d?|vae_name|lora_name\d?)$/.test(input)) continue;
+      const value = node.inputs?.[input];
+      if(typeof value!=="string" || /\{\{/.test(value)) continue;
+      const choices = Array.isArray(spec) && Array.isArray(spec[0]) ? spec[0] : null;
+      if(choices && choices.length && !choices.includes(value)){
+        throw new Error("节点 "+classType+" 的 "+input+" 缺少 "+value);
+      }
+    }
+  }
+  const hasOutput = Object.values(graph).some(node=>/save.*image|previewimage|saveanimated/i.test(node?.class_type||""));
+  if(!hasOutput) throw new Error("工作流里没有 SaveImage / PreviewImage，拿不到生成结果");
+  return true;
+}
+async function qwenUploadImage(cfg,dataUrl,key){
+  const blob = await (await fetch(dataUrl)).blob();
+  const ext = /png/i.test(blob.type) ? "png" : "jpg";
+  const name = "tavern-ref-"+seedOf(String(key||"ref")).toString(36)+"."+ext;
+  const form = new FormData();
+  form.append("image", blob, name);
+  form.append("overwrite", "true");
+  form.append("type", "input");
+  const response = await qwenResponse(await qwenFetch(qwenEndpoint(cfg)+"/upload/image",{
+    method:"POST", headers:qwenHeaders(cfg), body:form
+  }));
+  const result = await response.json().catch(()=>({}));
+  return result?.name || name;
+}
+async function sceneReferenceImages(){
+  const cfg = imageCfg();
+  if(cfg.refs === false) return [];
+  const out = [];
+  const playerName = String(S.playerIdentity?.name || S.worldRole?.name || "玩家");
+  if(S.avatarKey && S.refImage !== false){
+    const data = await imageGet(S.avatarKey).catch(()=>null);
+    if(data) out.push({key:S.avatarKey,label:"the protagonist "+playerName,data});
+  }
+  const limit = Math.max(0,Math.min(4,Number(cfg.refLimit ?? 3)));
+  for(const name of (S.present||[]).slice(0,limit)){
+    const c = (S.cast||[]).find(x=>x && x.name===name);
+    if(!c || !c.avatarKey || c.refImage === false) continue;
+    const data = await imageGet(c.avatarKey).catch(()=>null);
+    if(data) out.push({key:c.avatarKey,label:name+(c.identity?(" ("+c.identity+")"):""),data});
+  }
+  return out;
 }
 let imageDbPromise = null;
 function imageDb(){
@@ -295,6 +479,199 @@ async function migrateLegacyImages(state){
     });
     if(state.imageData===images) delete state.imageData;
   }catch(error){ /* Keep embedded copies until the migration has committed. */ }
+}
+/* ---- 每个旅途的背景图 ---- */
+function journeyBackgroundKey(worldId){ return "background:"+(worldId||"local"); }
+function journeyWorldMeta(worldId){
+  try{ return (singleWorlds()||[]).find(w=>w && w.id===worldId) || null; }catch(e){ return null; }
+}
+function writeJourneyWorldBackground(worldId,key){
+  const worlds = singleWorlds();
+  const w = worlds.find(x=>x && x.id===worldId);
+  if(!w) return;
+  if(key){ w.backgroundKey = key; }else{ delete w.backgroundKey; }
+  try{ saveSingleWorlds(worlds); }catch(e){}
+}
+function imageFileToBackgroundData(file){
+  return new Promise((resolve,reject)=>{
+    const url = URL.createObjectURL(file);
+    const img = new Image();
+    img.onload = ()=>{
+      try{
+        const max = 1600;
+        const scale = Math.min(1, max/Math.max(img.width||1,img.height||1));
+        const w = Math.max(1,Math.round((img.width||1)*scale));
+        const h = Math.max(1,Math.round((img.height||1)*scale));
+        const canvas = document.createElement("canvas");
+        canvas.width = w; canvas.height = h;
+        canvas.getContext("2d").drawImage(img,0,0,w,h);
+        const data = canvas.toDataURL("image/jpeg",0.82);
+        URL.revokeObjectURL(url);
+        resolve(data);
+      }catch(e){ URL.revokeObjectURL(url); reject(e); }
+    };
+    img.onerror = ()=>{ URL.revokeObjectURL(url); reject(new Error("无法读取这张图片，请换一张 JPG/PNG")); };
+    img.src = url;
+  });
+}
+async function setJourneyBackground(worldId,data){
+  const key = journeyBackgroundKey(worldId);
+  await imagePut(key,data);
+  writeJourneyWorldBackground(worldId,key);
+  if(S && S.worldId===worldId){
+    S.backgroundKey = key;
+    try{ await saveProgress(true,{allowOpening:true,reportError:true}); }catch(e){}
+    await applyJourneyBackground();
+  }
+  paintJourneyCover(worldId,key);
+  return key;
+}
+async function clearJourneyBackground(worldId){
+  writeJourneyWorldBackground(worldId,"");
+  if(S && S.worldId===worldId){
+    S.backgroundKey = "";
+    try{ await saveProgress(true,{allowOpening:true,reportError:true}); }catch(e){}
+    await applyJourneyBackground();
+  }
+  paintJourneyCover(worldId,"");
+}
+function backgroundSettingHint(scene, genre){
+  const text = [scene, genre, S && S.worldName, S && S.environment && S.environment.era].filter(Boolean).join(" ");
+  const culture = sceneCulture();
+  if(/酒馆|客栈|茶|店|铺|摊|市场|商业街/.test(text)){
+    return culture==="ancient Chinese"
+      ? "old wooden buildings and a quiet waterfront, awnings and crates, blank walls, no lettering or signboards"
+      : "a quiet urban commercial street with small storefronts, awnings, parked scooters and cars, no readable signs or lettering";
+  }
+  if(/小区|楼下|住宅|公寓|家|车/.test(text)){
+    return "a quiet residential area, apartment buildings, parked cars, trees, street lamps, closed residential entrances, no shops, no storefronts, no signs";
+  }
+  if(/山|林|河|湖|田野|村|乡|渡口|码头/.test(text)){
+    return culture==="ancient Chinese"
+      ? "an old riverside village, wooden piers, fields, trees, no commercial signs"
+      : "an open rural landscape, fields, a distant village, a river, trees, no commercial buildings or signs";
+  }
+  return "anonymous unmarked buildings, blank facades, no storefronts, no signs";
+}
+function journeyBackgroundPrompt(worldId){
+  const w = journeyWorldMeta(worldId) || {};
+  const genre = w.genre || (S && S.genre) || "";
+  const scene = String((S && S.scene) || w.scene || "").slice(0,100);
+  const setting = backgroundSettingHint(scene, genre);
+  const time = sceneTimeOfDay();
+  const weather = sceneWeatherEn();
+  const style = String(imageCfg().style||"").replace(/\bdark background\b/ig,"").replace(/\bnatural skin texture\b/ig,"").trim();
+  return "No people, no readable text, no letters, no Chinese characters, no signage, no watermark. A cinematic wide establishing background for an atmospheric story. "
+    +(genre?("Genre: "+genre+". "):"")
+    +(scene?("Current scene mood: "+scene+". "):"")
+    +"Setting: "+setting+". Time of day: "+time+". Lighting: "+sceneLightHint()+". "+(weather?weather+". ":"")
+    +"Natural cinematic lighting that matches the actual time, weather and place; detailed scenery, high detail, no forced dark mood."
+    +(style?(" "+style+"."):"");
+}
+function journeyBackgroundNegative(){
+  return IMG_NEG + ", people, human, person, character, crowd, portrait, face, hands, text, signage, chinese characters, calligraphy, shop signs, watermark, logo, letters, close-up";
+}
+async function generateJourneyBackground(worldId){
+  const cfg = imageCfg();
+  if(!cfg.enabled) throw new Error("请先在「图像设置」里启用图像生成");
+  const seed = seedOf("journey-bg:"+worldId+":"+Date.now());
+  const data = await qwenGenerate(cfg,journeyBackgroundPrompt(worldId),journeyBackgroundNegative(),"background",seed);
+  return setJourneyBackground(worldId,data);
+}
+async function applyJourneyBackground(){
+  const app = document.querySelector(".app");
+  if(!app) return;
+  const key = S && S.backgroundKey;
+  if(!key){ app.style.removeProperty("--journey-bg"); app.classList.remove("has-journey-bg"); return; }
+  try{
+    const data = await imageGet(key);
+    if(!data){ app.style.removeProperty("--journey-bg"); app.classList.remove("has-journey-bg"); return; }
+    app.style.setProperty("--journey-bg",'url("'+data+'")');
+    app.classList.add("has-journey-bg");
+  }catch(e){ app.style.removeProperty("--journey-bg"); app.classList.remove("has-journey-bg"); }
+}
+async function paintJourneyCover(worldId,key){
+  const btn = [...document.querySelectorAll(".world-open[data-id]")].find(el=>el.dataset.id===worldId);
+  if(!btn) return;
+  if(!key){ btn.style.removeProperty("background-image"); btn.classList.remove("has-cover"); return; }
+  try{
+    const data = await imageGet(key);
+    if(!data) return;
+    btn.style.backgroundImage = 'linear-gradient(180deg,rgba(20,16,12,.72),rgba(20,16,12,.9)), url("'+data+'")';
+    btn.style.backgroundSize = "cover";
+    btn.style.backgroundPosition = "center";
+    btn.classList.add("has-cover");
+  }catch(e){}
+}
+function paintJourneyCovers(){
+  document.querySelectorAll(".world-open[data-cover]").forEach(btn=>{
+    if(btn.dataset.cover) paintJourneyCover(btn.dataset.id,btn.dataset.cover);
+  });
+}
+function openJourneyBackgroundDialog(worldId){
+  const w = journeyWorldMeta(worldId);
+  if(!w) return;
+  const old = document.getElementById("jbg-mask"); if(old) old.remove();
+  const mask = document.createElement("div");
+  mask.id = "jbg-mask";
+  mask.className = "jbg-mask";
+  mask.innerHTML = '<div class="jbg-card" role="dialog" aria-modal="true" aria-label="旅途背景">'
+    +'<h2>旅途背景</h2>'
+    +'<div class="jbg-preview" id="jbg-preview"></div>'
+    +'<div class="jbg-actions">'
+    +'<button class="big-btn" id="jbg-upload">上传图片</button>'
+    +'<button class="big-btn ghost" id="jbg-generate">AI 生成</button>'
+    +'<button class="big-btn ghost" id="jbg-clear">清除</button>'
+    +'<button class="big-btn ghost" id="jbg-close">关闭</button>'
+    +'</div>'
+    +'<p class="form-note" id="jbg-status"></p>'
+    +'<input type="file" id="jbg-file" accept="image/*" hidden>'
+    +'</div>';
+  document.body.appendChild(mask);
+  const status = mask.querySelector("#jbg-status");
+  const preview = mask.querySelector("#jbg-preview");
+  const showPreview = async ()=>{
+    const key = (S && S.worldId===worldId ? S.backgroundKey : "") || journeyWorldMeta(worldId)?.backgroundKey || "";
+    if(!key){ preview.innerHTML = '<div class="jbg-empty">还没有设置背景图</div>'; return; }
+    try{
+      const data = await imageGet(key);
+      preview.innerHTML = data ? '<img alt="" src="'+data+'">' : '<div class="jbg-empty">图片丢失，请重新设置</div>';
+    }catch(e){ preview.innerHTML = '<div class="jbg-empty">图片读取失败</div>'; }
+  };
+  showPreview();
+  mask.querySelector("#jbg-close").onclick = ()=>mask.remove();
+  mask.addEventListener("click",event=>{ if(event.target===mask) mask.remove(); });
+  const file = mask.querySelector("#jbg-file");
+  mask.querySelector("#jbg-upload").onclick = ()=>file.click();
+  file.onchange = async ()=>{
+    const picked = file.files && file.files[0];
+    file.value = "";
+    if(!picked) return;
+    if(!/^image\//.test(picked.type)){ status.textContent = "请选择图片文件"; return; }
+    status.textContent = "正在处理图片……";
+    try{
+      const data = await imageFileToBackgroundData(picked);
+      await setJourneyBackground(worldId,data);
+      status.textContent = "背景已设置";
+      showPreview();
+    }catch(e){ status.textContent = "设置失败："+e.message; }
+  };
+  mask.querySelector("#jbg-generate").onclick = async ()=>{
+    const btn = mask.querySelector("#jbg-generate");
+    if(btn.disabled) return;
+    btn.disabled = true; status.textContent = "正在生成背景图，可能需要一会儿……";
+    try{
+      await generateJourneyBackground(worldId);
+      status.textContent = "背景已生成";
+      showPreview();
+    }catch(e){ status.textContent = "生成失败："+e.message; }
+    finally{ btn.disabled = false; }
+  };
+  mask.querySelector("#jbg-clear").onclick = async ()=>{
+    status.textContent = "正在清除……";
+    try{ await clearJourneyBackground(worldId); status.textContent = "已清除"; showPreview(); }
+    catch(e){ status.textContent = "清除失败："+e.message; }
+  };
 }
 function blobToDataURL(blob){
   return new Promise((res,rej)=>{ const r=new FileReader(); r.onload=()=>res(r.result); r.onerror=()=>rej(r.error); r.readAsDataURL(blob); });
@@ -381,7 +758,7 @@ function sceneCulture(){
   if(/武侠|江湖|中原|江南|古代|王朝|镖局|门派|官府|架空/.test(text)) return "ancient Chinese";
   if(/欧洲|中世纪|骑士|城堡|王国/.test(text)) return "medieval European";
   if(/科幻|未来|星舰|赛博|太空/.test(text)) return "science fiction";
-  if(/现代|都市|当代|日常/.test(text)) return "contemporary";
+  if(/现代|都市|当代|日常|1990年代|2000年代|2010年代|中国.*市|都市情感/.test(text)) return "contemporary";
   return "period-appropriate";
 }
 function sceneTimeOfDay(){
@@ -390,7 +767,16 @@ function sceneTimeOfDay(){
   if(minute < 11*60) return "morning";
   if(minute < 17*60) return "afternoon";
   if(minute < 19*60) return "dusk";
-  return "night, warm lantern light";
+  return "night";
+}
+function sceneLightHint(){
+  const time = sceneTimeOfDay();
+  if(time === "pre-dawn night") return "faint pre-dawn light";
+  if(time === "night") return sceneCulture()==="ancient Chinese" ? "warm lantern light" : "street lights, window light and moonlight";
+  if(time === "dusk") return "warm dusk light";
+  if(time === "morning") return "soft morning daylight";
+  if(time === "afternoon") return "natural afternoon daylight";
+  return "natural daylight";
 }
 function sceneWeatherEn(){
   const w = String(S.environment?.weather||"");
@@ -418,7 +804,7 @@ function scenePeopleClause(){
       c.appearance, c.outfit].filter(Boolean).join(", ");
     return (positions[index]||"foreground")+": "+who;
   }).filter(Boolean);
-  if(!people.length) return "no people visible, only the environment";
+  if(!people.length) return "the protagonist alone, no other people visible";
   if(people.length===1) return "single subject, exactly 1 person visible: "+people[0]+"; full body and face visible";
   return "TWO-SHOT GROUP COMPOSITION. exactly "+people.length+" people in the same frame, all clearly visible and interacting: "+people.join(" | ")+"; do not omit any character; no crowd";
 }
@@ -431,15 +817,17 @@ function finalizeScenePrompt(prompt){
     .replace(/\s+/g," ").trim();
   const count = (S.present||[]).length;
   const lead = count>1 ? ("TWO MEN IN FRAME, " + count + " PEOPLE TOGETHER. ") : "";
+  const currentBeat = [m.action, String(m.moment||"").slice(-500)].filter(Boolean).join(". ");
+  const sceneSummary = String(m.scene||"").trim();
   const anchors = [
     "cinematic photorealistic narrative scene, film still",
-    m.scene ? "story moment: "+m.scene : "",
+    currentBeat ? "current visible beat: "+currentBeat : (sceneSummary ? "story moment: "+sceneSummary : ""),
     "setting: "+(m.place||"period-appropriate location")+(m.era?(", "+m.era):""),
     "culture: "+sceneCulture()+", period-accurate architecture and clothing",
     "time of day: "+sceneTimeOfDay(),
+    "lighting: "+sceneLightHint(),
     sceneWeatherEn(),
     scenePeopleClause(),
-    m.moment ? "visible action: "+m.moment.slice(-420) : "",
     style,
     "35mm lens, eye level, medium-wide composition, natural light, high detail",
     "no text, no signage, no calligraphy, no banners, no watermark"
@@ -681,14 +1069,40 @@ async function generateSceneImage({signal=null}={}){
     ? "EXACTLY "+totalPeople+" PEOPLE IN FRAME: the protagonist and "+(totalPeople-1)+" other character(s), all fully visible, full body, no missing person. "
     : "ONE PERSON IN FRAME: the protagonist, full body. ";
   if(cfg.llmPrompt) imageToast("正在让 LLM 写视觉提示词……",0);
-  const prompt = countLead + await visualPrompt(S,"scene");
+  const basePrompt = countLead + await visualPrompt(S,"scene");
+  const refs = [];
+  if(cfg.refs !== false && imageSupportsRefs(cfg)){
+    try{
+      const candidates = await sceneReferenceImages();
+      for(const item of candidates){
+        try{
+          const filename = await qwenUploadImage(cfg,item.data,item.key);
+          if(filename) refs.push({filename,label:item.label});
+        }catch(e){}
+      }
+      if(refs.length) imageToast("参考图："+refs.map(r=>r.label).join("、"),3000);
+    }catch(e){}
+  }
+  const refClause = refs.length
+    ? " VISUAL REFERENCES: "+refs.map((r,i)=>"image "+(i+1)+" = "+r.label).join("; ")
+      +". Keep each referenced character's exact face, hair, skin, body type and outfit from the references; do not replace them with generic faces."
+    : "";
+  const prompt = basePrompt + refClause;
   if(cfg.llmPrompt) imageToast("视觉提示词已生成，正在生成图片……",0);
   if(signal && signal.aborted) throw aborted();
   const pendingMeta = {worldId:storyId,timelineId,key,startTurn,sceneLabel:startSceneLabel,createdAt:Date.now()};
   if(!currentImageStory(pendingMeta)) throw aborted();
-  const data = await qwenGenerate(cfg,prompt,sceneNegative(),"scene",seedOf(key),signal,promptId=>{
+  const generateWith = refFiles => qwenGenerate(cfg,refFiles.length?prompt:basePrompt,sceneNegative(),"scene",seedOf(key),signal,promptId=>{
     try{ localStorage.setItem(pendingImageKey(pendingMeta),JSON.stringify({...pendingMeta,promptId})); }catch(error){}
-  });
+  },refFiles);
+  let data;
+  try{
+    data = await generateWith(refs.map(r=>r.filename));
+  }catch(error){
+    if(!refs.length) throw error;
+    imageToast("参考图生成失败，改用纯文字重试……",3000);
+    data = await generateWith([]);
+  }
   if(signal?.aborted || !await attachSceneImage(pendingMeta,data)) throw aborted();
   return key;
 }
@@ -745,16 +1159,46 @@ function showImageSettings(back = showTitle, backLabel = back===showTitle ? "返
   $("overlay").classList.remove("hidden");
   card.innerHTML = `
     <h1>图像设置</h1>
-    <div class="sub">直连 ComfyUI 生成 Qwen Image 2.1 头像和场景配图。剧情里点 🖼，图片会出现在聊天记录中。</div>
+    <div class="sub">直连 ComfyUI 生成头像和场景配图：可用内置 Qwen Image 2.1，也可粘贴任意通用 ComfyUI API 工作流。剧情里点 🖼，图片会出现在聊天记录中。</div>
     <form class="auth-form" id="image-form" autocomplete="off">
       <label class="check-line"><input type="checkbox" id="image-enabled" ${cfg.enabled?"checked":""}> 启用图像生成</label>
       <label class="check-line"><input type="checkbox" id="image-llm-prompt" ${cfg.llmPrompt?"checked":""}> 让 LLM 写视觉提示词（动作/关系最准，单张多等几秒）</label>
       <div class="form-note">关闭时用本地模板，速度快；开启后先让 LLM 根据当前剧情写生图提示词，动作和人物关系更准，但每张图会多等几秒。</div>
+      <label class="check-line"><input type="checkbox" id="image-refs" ${cfg.refs!==false?"checked":""}> 剧情图引用已生成的角色头像（保持人物长相/服装一致）</label>
+      <div class="form-note">会把你和在场角色的已生成头像作为参考图传给模型；没生成头像的角色自动跳过。</div>
+      <label for="image-ref-limit">剧情图最多参考几个在场角色</label>
+      <select id="image-ref-limit">
+        ${[0,1,2,3,4].map(n=>'<option value="'+n+'"'+(Number(cfg.refLimit??3)===n?" selected":"")+'>'+(n===0?"不引用在场角色":(n+" 个"))+'</option>').join("")}
+      </select>
+      <label for="image-kind">生图模型 / 工作流</label>
+      <select id="image-kind">
+        <option value="qwen" ${cfg.mode!=="generic"?"selected":""}>Qwen Image 2.1（内置工作流）</option>
+        <option value="generic" ${cfg.mode==="generic"?"selected":""}>通用 ComfyUI 工作流（API JSON）</option>
+      </select>
+      <div id="image-generic-box" ${cfg.mode==="generic"?"":"hidden"}>
+        <label for="image-workflow">剧情图工作流（API JSON，可用 {{ref1}}…{{ref4}}）</label>
+        <textarea id="image-workflow" rows="6" spellcheck="false" placeholder='在 ComfyUI 用「Save (API Format)」导出的剧情图 JSON'>${escapeHtml(cfg.workflow||"")}</textarea>
+        <input type="file" id="image-workflow-file" accept=".json,application/json" hidden>
+        <button type="button" class="big-btn ghost" id="image-workflow-import">导入剧情图 JSON</button>
+        <label for="image-workflow-avatar" style="margin-top:8px">头像 / 背景工作流（API JSON，不要用 {{refN}}）</label>
+        <textarea id="image-workflow-avatar" rows="6" spellcheck="false" placeholder='在 ComfyUI 用「Save (API Format)」导出的头像/背景 JSON'>${escapeHtml(cfg.workflowAvatar||"")}</textarea>
+        <input type="file" id="image-workflow-avatar-file" accept=".json,application/json" hidden>
+        <button type="button" class="big-btn ghost" id="image-workflow-avatar-import">导入头像/背景 JSON</button>
+        <label for="image-preset" style="margin-top:8px">工作流模板</label>
+        <select id="image-preset">
+          <option value="">选择预设…</option>
+          <option value="sdxl">SDXL / Illustrious / Pony</option>
+          <option value="sd15">SD 1.5</option>
+          <option value="flux">Flux（需先装 Flux 模型/CLIP/VAE）</option>
+        </select>
+        <button type="button" class="big-btn ghost" id="image-workflow-check">检查占位符与模型</button>
+        <div class="form-note">通用模式可用于 SDXL、Flux、SD1.5 等任意已装模型。占位符：{{prompt}} {{negative}} {{seed}} {{width}} {{height}} {{steps}} {{model}}。参考图占位符 {{ref1}}…{{ref4}} 只放在剧情图工作流的 LoadImage 节点里；头像/背景工作流不要带 {{refN}}。预设是纯文字工作流；要让 SDXL/Flux 也参考角色头像，需要在工作流里加 IP-Adapter/参考图节点并使用 {{refN}}。</div>
+      </div>
       <label for="image-base">ComfyUI 地址</label>
       <input id="image-base" type="url" maxlength="512" value="${escapeHtml(cfg.address)}" placeholder="http://电脑地址:8189/qwen">
-      <label for="image-model">模型名</label>
+      <label for="image-model">模型名（Qwen 内置 / {{model}} 占位符）</label>
       <input id="image-model" type="text" maxlength="250" value="${escapeHtml(cfg.model)}">
-      <label for="image-mode">生成模式</label>
+      <label for="image-mode">Qwen 步数模式（仅内置 Qwen 工作流）</label>
       <select id="image-mode">
         <option value="20" ${cfg.lora?"":"selected"}>不使用 LoRA · 20 步（画质稳，较慢）</option>
         <option value="4" ${cfg.lora?"selected":""}>使用 Lightning LoRA · 4 步（最快）</option>
@@ -778,6 +1222,11 @@ function showImageSettings(back = showTitle, backLabel = back===showTitle ? "返
     const next = {...cfg,
       enabled: $("image-enabled").checked,
       llmPrompt: $("image-llm-prompt").checked,
+      refs: $("image-refs").checked,
+      refLimit: Number($("image-ref-limit").value)||0,
+      mode: $("image-kind").value,
+      workflow: $("image-workflow").value.trim(),
+      workflowAvatar: $("image-workflow-avatar").value.trim(),
       address: $("image-base").value.trim(),
       model: $("image-model").value.trim(),
       steps: useLora ? 4 : 20,
@@ -790,21 +1239,78 @@ function showImageSettings(back = showTitle, backLabel = back===showTitle ? "返
     if(!next.user) next.pass = "";
     return next;
   };
+  const kindSel = $("image-kind");
+  const genericBox = $("image-generic-box");
+  const syncKind = ()=>{ genericBox.hidden = kindSel.value !== "generic"; };
+  kindSel.onchange = syncKind;
+  syncKind();
+  const importWorkflow = (fileInputId,buttonId,textareaId,label)=>{
+    const fileInput = $(fileInputId);
+    $(buttonId).onclick = ()=>fileInput.click();
+    fileInput.onchange = async ()=>{
+      const file = fileInput.files && fileInput.files[0];
+      fileInput.value = "";
+      if(!file) return;
+      try{
+        const text = await file.text();
+        JSON.parse(text);
+        $(textareaId).value = text;
+        status.textContent = "已导入"+label+" JSON";
+      }catch(e){ status.textContent = "导入失败：不是有效 JSON"; }
+    };
+  };
+  importWorkflow("image-workflow-file","image-workflow-import","image-workflow","剧情图工作流");
+  importWorkflow("image-workflow-avatar-file","image-workflow-avatar-import","image-workflow-avatar","头像/背景工作流");
+  const presetSel = $("image-preset");
+  if(presetSel) presetSel.onchange = ()=>{
+    const key = presetSel.value;
+    if(!key) return;
+    const text = JSON.stringify(IMAGE_WORKFLOW_PRESETS[key],null,2);
+    $("image-workflow").value = text;
+    $("image-workflow-avatar").value = text;
+    kindSel.value = "generic";
+    syncKind();
+    status.textContent = "已填入模板。请把模型名改成你的模型文件，或把 {{model}} 改成实际文件名后测试连接。";
+    presetSel.value = "";
+  };
+  const checkWorkflowBtn = $("image-workflow-check");
+  if(checkWorkflowBtn) checkWorkflowBtn.onclick = ()=>{
+    const lines = [];
+    for(const [label,text] of [["剧情图",$("image-workflow").value],["头像/背景",$("image-workflow-avatar").value]]){
+      if(!text.trim()){ lines.push(label+"：未填写"); continue; }
+      try{
+        const info = inspectWorkflow(text);
+        const missing = ["prompt","seed","width","height"].filter(key=>!info.placeholders.includes(key));
+        lines.push(label+"：占位符 "+(info.placeholders.join("/")||"无")
+          +"；模型 "+(info.models.join("，")||"未检测到")
+          +"；输出 "+(info.outputs.join("/")||"缺少 SaveImage/PreviewImage")
+          +(missing.length ? "；缺少 "+missing.join("/") : ""));
+      }catch(e){ lines.push(label+"："+e.message); }
+    }
+    status.textContent = lines.join(" ｜ ");
+  };
   $("image-back").onclick = back;
   $("image-test").onclick = async ()=>{
     status.textContent = "测试中……";
     try{
       const next = readSettings();
-      const base = qwenEndpoint(next);
-      const headers = qwenHeaders(next);
-      if(!next.model) throw new Error("请填写模型名");
-      const missing = await QwenWorkflow.missingModels(async node=>{
-        const response = await qwenFetch(base+"/object_info/"+node,{headers});
-        if(response.status===404) return null;
-        return (await (await qwenResponse(response)).json())[node];
-      },{...QwenWorkflow.defaults,unet:next.model,useLora:next.lora});
-      if(missing.length) throw new Error("ComfyUI 缺少 "+missing.join("、"));
-      status.textContent = "连接成功，Qwen 模型和节点已就绪。";
+      if(next.mode==="generic"){
+        if(!next.workflow && !next.workflowAvatar) throw new Error("请至少填写一个通用工作流 JSON");
+        if(next.workflow) await testGenericWorkflow(next,next.workflow);
+        if(next.workflowAvatar) await testGenericWorkflow(next,next.workflowAvatar);
+        status.textContent = "连接成功，通用工作流的节点可用。";
+      }else{
+        const base = qwenEndpoint(next);
+        const headers = qwenHeaders(next);
+        if(!next.model) throw new Error("请填写模型名");
+        const missing = await QwenWorkflow.missingModels(async node=>{
+          const response = await qwenFetch(base+"/object_info/"+node,{headers});
+          if(response.status===404) return null;
+          return (await (await qwenResponse(response)).json())[node];
+        },{...QwenWorkflow.defaults,unet:next.model,useLora:next.lora});
+        if(missing.length) throw new Error("ComfyUI 缺少 "+missing.join("、"));
+        status.textContent = "连接成功，Qwen 模型和节点已就绪。";
+      }
     }catch(e){ status.textContent = "连接失败："+e.message; }
   };
   $("image-form").onsubmit = (e)=>{
@@ -814,7 +1320,16 @@ function showImageSettings(back = showTitle, backLabel = back===showTitle ? "返
       next = readSettings();
       if(next.enabled){
         next.address = qwenEndpoint(next);
-        if(!next.model) throw new Error("请填写模型名");
+        if(next.mode==="generic"){
+          if(!next.workflow && !next.workflowAvatar) throw new Error("请填写通用工作流 JSON");
+          for(const [label,text] of [["剧情图",next.workflow],["头像/背景",next.workflowAvatar]]){
+            if(!text) continue;
+            try{ JSON.parse(text); }
+            catch(e){ throw new Error(label+"工作流 JSON 无法解析"); }
+          }
+        }else if(!next.model){
+          throw new Error("请填写模型名");
+        }
       }
     }catch(error){ status.textContent = error.message; return; }
     saveImageCfg(next);
@@ -823,6 +1338,11 @@ function showImageSettings(back = showTitle, backLabel = back===showTitle ? "返
   };
 }
 
+function requestSkipScene(){
+  if(typeof activeTurn!=="undefined" && activeTurn) return;
+  if(typeof S==="undefined" || !S || !S.turn) return;
+  aiTurn({speech:true,text:"跳过当前场景，直接进入下一个有意义的场景。",target:""});
+}
 async function requestSceneImage(){
   const btn = $("btn-scene-img");
   if(btn.disabled || sceneImageBusy) return;
@@ -1023,11 +1543,12 @@ async function showTitle(){
         ${journeys.length ? journeys.map(w=>{
           const meta = [w.genre,w.finished ? "已完结" : w.turn ? "第 "+w.turn+" 幕" : "尚未开始",w.scene?.slice(0,28)].filter(Boolean);
           return `<div class="world-row">
-            <button class="world-open" data-id="${escapeHtml(w.id)}">
+            <button class="world-open" data-id="${escapeHtml(w.id)}" data-cover="${escapeHtml(w.backgroundKey||"")}">
               <span class="w-name">${escapeHtml(w.name)}</span>
               <span class="w-meta">${escapeHtml(meta.join(" · "))}</span>
             </button>
             <button class="world-ren" data-id="${escapeHtml(w.id)}" data-name="${escapeHtml(w.name)}" aria-label="重命名 ${escapeHtml(w.name)}">✎</button>
+            <button class="world-ren world-bg" data-id="${escapeHtml(w.id)}" data-name="${escapeHtml(w.name)}" type="button" aria-label="设置旅途背景 ${escapeHtml(w.name)}" title="设置旅途背景">🌄</button>
             <button class="world-ren world-backup" data-id="${escapeHtml(w.id)}" type="button" aria-label="备份 ${escapeHtml(w.name)}" title="导出旅途备份"><span class="world-backup-icon" aria-hidden="true"></span></button>
             <button class="world-del" data-id="${escapeHtml(w.id)}" aria-label="删除 ${escapeHtml(w.name)}">✕</button>
           </div>`;
@@ -1127,9 +1648,13 @@ async function showTitle(){
   card.querySelectorAll(".world-open").forEach(btn=>{
     btn.onclick = ()=>menuAction(()=>loadWorld(btn.dataset.id,stillHere));
   });
-  card.querySelectorAll(".world-ren:not(.world-backup)").forEach(btn=>{
+  card.querySelectorAll(".world-ren:not(.world-backup):not(.world-bg)").forEach(btn=>{
     btn.onclick = ()=>renameWorld(btn.dataset.id,btn.dataset.name);
   });
+  card.querySelectorAll(".world-bg").forEach(btn=>{
+    btn.onclick = ()=>openJourneyBackgroundDialog(btn.dataset.id);
+  });
+  paintJourneyCovers();
   card.querySelectorAll(".world-del").forEach(btn=>{
     btn.onclick = ()=>{
       if(!confirm("删除这份旅途及其存档？\n小说剧本里的原文不会被删除。")) return;
@@ -1182,17 +1707,21 @@ async function showTitle(){
   if(restore) restore.onclick = ()=>{ restoreHiddenBooks(); showTitle(); };
   const search = $("builtin-search");
   if(search){
-    const items = [...card.querySelectorAll(".builtin-item,.user-book")];
+    const normalize = text=>text.normalize("NFKC").toLowerCase().replace(/\s+/g,"");
+    const items = [...card.querySelectorAll(".builtin-item,.user-book")].map(btn=>({
+      cell:btn.closest(".builtin-cell") || btn,
+      text:normalize(btn.textContent)
+    }));
+    const empty = $("search-empty");
     const filterBooks = ()=>{
-      const query = search.value.trim().toLowerCase();
+      const terms = search.value.trim().split(/\s+/).map(normalize);
       let count = 0;
-      items.forEach(btn=>{
-        const cell = btn.closest(".builtin-cell");
-        const hide = !btn.textContent.toLowerCase().includes(query);
-        if(cell) cell.hidden = hide; else btn.hidden = hide;
-        if(!hide) count++;
-      });
-      $("search-empty").hidden = count!==0;
+      for(const {cell,text} of items){
+        const match = terms.every(term=>text.includes(term));
+        if(cell.hidden===match) cell.hidden = !match;
+        if(match) count++;
+      }
+      empty.hidden = count!==0;
     };
     search.oninput = filterBooks;
     card.querySelectorAll(".builtin-item").forEach(btn=>{
@@ -1568,7 +2097,9 @@ async function showIllustratedScenario(book,stillHere){
 async function showEnterSelect(full, stillHere){
   const card = $("card");
   const text = full.text||"";
-  const chapters = Array.isArray(full.chapters) ? full.chapters : [];
+  const chapters = Array.isArray(full.chapters) && full.chapters.length
+    ? full.chapters
+    : detectChapters(full.text || "");
   const initialGenre = GENRES.some(g=>g.id===full.genre) ? full.genre : "";
   const token = AUTH.token;
   card.innerHTML = `
@@ -1602,6 +2133,11 @@ async function showEnterSelect(full, stillHere){
   const rangeEl = range;
   const here = ()=>AUTH.token===token && $("enter-range")===rangeEl;
   const useChapter = ()=> !!(byChapter && byChapter.checked && chapterSel);
+  const chapterAt = cut => {
+    if(!chapters.length) return null;
+    for(let i=chapters.length-1;i>=0;i--) if(Number(chapters[i].offset)<=cut) return chapters[i];
+    return chapters[0] || null;
+  };
   const position = ()=> useChapter()
     ? (chapters[Number(chapterSel.value)]?.offset || 0)
     : Math.floor(text.length * Number(range.value) / 100);
@@ -1626,7 +2162,8 @@ async function showEnterSelect(full, stillHere){
       return;
     }
     const pct = Number(range.value);
-    if(label) label.textContent = pct===0 ? "从头开始" : "选段的 "+pct+"%";
+    const c = chapterAt(position());
+    if(label) label.textContent = pct===0 ? "从头开始" : "全书约 "+pct+"%"+(c?" · "+c.title:"");
     renderPreview();
   }
   function syncMode(){
@@ -1639,9 +2176,12 @@ async function showEnterSelect(full, stillHere){
   if(byChapter) byChapter.onchange = syncMode;
   if(chapterSel) chapterSel.onchange = updatePreview;
   syncMode();
-  const entryTitle = ()=> useChapter()
-    ? (chapters[Number(chapterSel.value)]?.title || "所选章回")
-    : (position() ? "所选原文位置" : "原文开头");
+  const entryTitle = ()=>{
+    if(useChapter()) return chapters[Number(chapterSel.value)]?.title || "所选章回";
+    if(!position()) return "原文开头";
+    const c = chapterAt(position());
+    return "全书约 "+Number(range.value)+"%"+(c?" · "+c.title:"");
+  };
   $("btn-enter-next").onclick = ()=>{
     const cut = position();
     const before = text.slice(Math.max(0,cut-18000),cut);
@@ -1685,6 +2225,451 @@ async function enrichRoleCards(full, roles, context, signal){
   }catch(e){ return roles; }
 }
 
+/* 导入小说的角色合并：处理「王致远 / 致远」「老陈 / 陈辉」这类同一人被拆成多条，
+   并按当前起点附近的原文决定哪个名字更常用，保留更正式的名字与当前年龄。 */
+function importNameKey(name){
+  return String(name||"").replace(/\s+/g,"").trim();
+}
+function importIdentitySegments(text){
+  return String(text||"").split(/[，,、；;。\s]+/).map(s=>s.trim()).filter(Boolean);
+}
+function importNicknameOf(name){
+  const n=importNameKey(name);
+  return /^[老小阿][\u4e00-\u9fa5]$/.test(n) ? n.slice(1) : "";
+}
+function importAliasKeys(c){
+  return importCleanAliases(c?.aliases||[], c?.name);
+}
+const IMPORT_SURNAMES = new Set("赵钱孙李周吴郑王冯陈褚卫蒋沈韩杨朱秦尤许何吕施张孔曹严华金魏陶姜戚谢邹喻柏水窦章云苏潘葛奚范彭郎鲁韦昌马苗凤花方俞任袁柳鲍史唐费廉岑薛雷贺倪汤滕殷罗毕郝邬安常乐于时傅皮卞齐康伍余元卜顾孟平黄和穆萧尹姚邵湛汪祁毛禹狄米贝明臧计伏成戴谈宋茅庞熊纪舒屈项祝董梁杜阮蓝闵席季麻强贾路娄危江童颜郭梅盛林刁钟徐邱骆高夏蔡田樊胡凌霍虞万支柯昝管卢莫经房裘缪干解应宗丁宣贲邓郁单杭洪包诸左石崔吉钮龚程嵇邢滑裴陆荣翁荀羊於惠甄曲家封芮羿储靳汲邴糜松井段富巫乌焦巴弓牧隗山谷车侯宓蓬全郗班仰秋仲伊宫宁仇栾暴甘钭厉戎祖武符刘景詹束龙叶幸司韶郜黎蓟薄印宿白怀蒲邰从鄂索咸籍赖卓蔺屠蒙池乔阴胥能苍双闻莘党翟谭贡劳逄姬申扶堵冉宰郦雍却璩桑桂濮牛寿通边扈燕冀郏浦尚农温别庄晏柴瞿阎充慕连茹习宦艾鱼容向古易慎戈廖庾终暨居衡步都耿满弘匡国文寇广禄阙东欧殳沃利蔚越夔隆师巩厍聂晁勾敖融冷訾辛阚那简饶空曾毋沙乜养鞠须丰巢关蒯相查后荆红游竺权逯盖益桓公".split(""));
+const IMPORT_GENERIC_ALIASES = new Set(["你小子","小伙子","胖子","小胖子","小胖","傻小子","乡巴佬","小家伙","老家伙","老东西","老狐狸","哥哥","姐姐","弟弟","妹妹","老伴","老公","老婆","我爸","我妈","父亲","母亲","爸爸","妈妈","叔叔","阿姨","大伯","大娘","大姐","女婿","杀人者","好学生","我那好学生","大老板","小老板","老板娘","老板","厂长","经理","主任","老师","师傅","警官","队长","村长","助理","凶手","警察","医生","护士","司机","店员","房东","客人","邻居","朋友们","大家","众人"]);
+function importSurname(name){
+  const n=importNameKey(name);
+  const nick=n.match(/^[老小阿]([\u4e00-\u9fa5])$/);
+  if(nick) return IMPORT_SURNAMES.has(nick[1])?nick[1]:"";
+  if(n.length>=2 && n.length<=4 && /^[\u4e00-\u9fa5]+$/.test(n) && IMPORT_SURNAMES.has(n[0])) return n[0];
+  return "";
+}
+/* 清掉导入模型塞进 aliases 的描述性称呼、泛称和别人的全名：
+   如「老赵（小刘称呼）」「你小子」「我妈」「刘勇」，避免引擎把不同人认成同一个。 */
+function importCleanAliases(aliases, canonicalName){
+  const canonical=importNameKey(canonicalName);
+  const canonicalSurname=importSurname(canonical);
+  const out=[];
+  for(const raw of (Array.isArray(aliases)?aliases:[])){
+    const a=importNameKey(raw);
+    if(!a || a===canonical) continue;
+    if(a.length<2 || a.length>10) continue;
+    if(/[（(）)【】\[\]{}]/.test(a)) continue;
+    if(a.includes("的")) continue;
+    if(IMPORT_GENERIC_ALIASES.has(a)) continue;
+    if(/(?:母亲|父亲|妈妈|爸爸|老婆|丈夫|儿子|女儿|侄女|侄子|女婿|媳妇|大哥|大嫂|二姐|三姐|四姐)$/.test(a)) continue;
+    if(/(?:他|她)(?:娘|妈|爸|爹)$/.test(a)) continue;
+    const aliasSurname=importSurname(a);
+    if(canonicalSurname && aliasSurname && aliasSurname!==canonicalSurname) continue;
+    if(out.includes(a)) continue;
+    out.push(a);
+  }
+  return out;
+}
+function importBigrams(text){
+  const t=String(text||"").replace(/[\s，,。；;、！？!?："“”'‘’（）()]/g,"");
+  const out=new Set();
+  for(let i=0;i<t.length-1;i++) out.add(t.slice(i,i+2));
+  return out;
+}
+function importProfileOverlap(a,b){
+  const A=importBigrams([a?.identity,a?.job,a?.personality].filter(Boolean).join(" "));
+  const B=importBigrams([b?.identity,b?.job,b?.personality].filter(Boolean).join(" "));
+  if(!A.size||!B.size) return 0;
+  let n=0;
+  for(const x of A) if(B.has(x)) n++;
+  return n;
+}
+function importRelationExtra(extra){
+  return /(母亲|父亲|妈妈|爸爸|儿子|女儿|妻子|丈夫|老婆|老公|哥哥|姐姐|弟弟|妹妹|叔叔|婶婶|阿姨|舅舅|舅妈|姑姑|姑父|爷爷|奶奶|外公|外婆|侄子|侄女|外甥|堂哥|堂姐|堂弟|堂妹|表哥|表姐|表弟|表妹|师父|师傅|徒弟|掌柜|老板|先生|夫人|大人|公子|姑娘|小姐|一家|全家)/.test(String(extra||""));
+}
+function importIdentityCallsName(text, name){
+  const n=importNameKey(name);
+  if(!n) return false;
+  return importIdentitySegments(text).some(segment=>{
+    const s=importNameKey(segment);
+    return s===n || new RegExp("^(?:人称|外号|绰号|大家都叫|叫他|叫她|叫做?)"+n+"$").test(s);
+  });
+}
+function sameImportedCharacter(a,b){
+  const x=importNameKey(a?.name), y=importNameKey(b?.name);
+  if(!x || !y) return false;
+  if(x===y) return true;
+  const keysA=[x,...importAliasKeys(a)].filter(Boolean);
+  const keysB=[y,...importAliasKeys(b)].filter(Boolean);
+  for(const p of keysA) for(const q of keysB){
+    if(p===q) return true;
+    if(p.length>=2 && q.length>=2){
+      // 只认「全名 vs 结尾简称」（王致远 / 致远）；「老陈 vs 老陈母亲」这种前缀关系不能并
+      if(q.endsWith(p)){
+        const extra=q.slice(0,q.length-p.length);
+        if(extra.length<=2 && !importRelationExtra(extra)) return true;
+      }
+      if(p.endsWith(q)){
+        const extra=p.slice(0,p.length-q.length);
+        if(extra.length<=2 && !importRelationExtra(extra)) return true;
+      }
+    }
+  }
+  // 「老陈 / 陈辉」这类只有姓相同、称呼不同的情况：称呼取本名里的姓，
+  // 且身份描述有明确证据（互相提到，或描述高度重合），避免把「老王」并进「王致远」
+  const nx=importNicknameOf(x), ny=importNicknameOf(y);
+  const aText=[a?.identity,a?.job,a?.personality].filter(Boolean).join(" ");
+  const bText=[b?.identity,b?.job,b?.personality].filter(Boolean).join(" ");
+  const overlap=importProfileOverlap(a,b);
+  if(nx && y.startsWith(nx) && (overlap>=6 || importIdentityCallsName(bText,x) || importIdentityCallsName(aText,y))) return true;
+  if(ny && x.startsWith(ny) && (overlap>=6 || importIdentityCallsName(aText,y) || importIdentityCallsName(bText,x))) return true;
+  return false;
+}
+/* 这本书的年龄会随剧情跨度变化。分析分段时记录「年龄 + 所在位置」，
+   进入时按起点位置取此前最近的一次，避免把后半生的年龄带到中段。 */
+function importAgeAt(characters, windowStart=0, preferredAge){
+  const samples=[];
+  for(const c of (characters||[])){
+    let has=false;
+    for(const s of (Array.isArray(c?.ageSamples)?c.ageSamples:[])){
+      const age=Number(s?.age);
+      if(!Number.isFinite(age)||age<6||age>120) continue;
+      samples.push({at:Number(s.at)||0,age:Math.round(age)});
+      has=true;
+    }
+    if(has) continue;
+    const age=Number(c?.age);
+    if(Number.isFinite(age)&&age>=6&&age<=120) samples.push({at:Number(c._at)||0,age:Math.round(age)});
+  }
+  if(!samples.length) return undefined;
+  samples.sort((a,b)=>a.at-b.at||a.age-b.age);
+  const before=samples.filter(s=>s.at<=Number(windowStart||0));
+  if(!before.length) return samples[0].age;
+  const at=before[before.length-1].at;
+  const tied=before.filter(s=>s.at===at).map(s=>s.age);
+  const preferred=Math.round(Number(preferredAge));
+  if(Number.isFinite(preferred)&&tied.includes(preferred)) return preferred;
+  return tied[0];
+}
+function importAgeSamples(group){
+  const seen=new Set(), out=[];
+  for(const c of (group||[])){
+    const list=Array.isArray(c?.ageSamples)?c.ageSamples:[];
+    const samples=list.length?list:(Number.isFinite(Number(c?.age))&&Number(c?.age)>=6
+      ? [{at:Number(c?._at)||0,age:Math.round(Number(c.age))}]:[]);
+    for(const s of samples){
+      const age=Number(s?.age);
+      if(!Number.isFinite(age)||age<6||age>120) continue;
+      const at=Number(s.at)||0;
+      const key=at+"|"+Math.round(age);
+      if(seen.has(key)) continue;
+      seen.add(key);
+      out.push({at,age:Math.round(age)});
+    }
+  }
+  return out.sort((a,b)=>a.at-b.at||a.age-b.age);
+}
+function normalizeImportedCharacters(characters, nearbyText="", playerName="", opts={}){
+  const windowStart=Number(opts.windowStart)||0;
+  const list=(characters||[]).filter(c=>c && importNameKey(c.name)).map(c=>({...c,name:importNameKey(c.name)}));
+  if(!list.length) return [];
+  const parent=list.map((_,i)=>i);
+  const find=i=>parent[i]===i?i:(parent[i]=find(parent[i]));
+  const union=(a,b)=>{a=find(a);b=find(b);if(a!==b)parent[b]=a;};
+  for(let i=0;i<list.length;i++) for(let j=i+1;j<list.length;j++){
+    if(sameImportedCharacter(list[i],list[j])) union(i,j);
+  }
+  const groups=new Map();
+  list.forEach((c,i)=>{ const r=find(i); if(!groups.has(r)) groups.set(r,[]); groups.get(r).push(c); });
+  const text=String(nearbyText||"");
+  const out=[];
+  for(const group of groups.values()){
+    const scored=group.map(c=>{
+      const name=importNameKey(c.name);
+      const hits=text?text.split(name).length-1:0;
+      // 起点附近常用名优先，其次偏好完整姓名而不是「老陈/小王」这类称呼
+      return {c,score:hits*10+name.length*2+(importNicknameOf(name)?0:2)};
+    }).sort((a,b)=>b.score-a.score);
+    const canonical=scored[0].c;
+    let name=importNameKey(canonical.name);
+    const fullName=scored.map(x=>importNameKey(x.c.name)).find(n=>n.length===3&&!importNicknameOf(n));
+    if(fullName && (importNicknameOf(name) || fullName.endsWith(name))) name=fullName;
+    const ageSamples=importAgeSamples(group);
+    const age=importAgeAt(group,windowStart,Number(canonical.age));
+    const aliases=importCleanAliases([...new Set(group.flatMap(c=>[importNameKey(c.name),...importAliasKeys(c)]).filter(n=>n!==name))],name);
+    const merged={...canonical,name,age,aliases};
+    if(ageSamples.length) merged.ageSamples=ageSamples;
+    if(aliases.length) merged.profileAliases=[...new Set([...(merged.profileAliases||[]),...aliases])];
+    for(const {c} of scored.slice(1)){
+      for(const key of ["identity","personality","appearance","outfit","origin","gender","species","height","weight","job","status","goal","voice","wealth","coin","rep","moral","wanted","attrs","combat","knows","attitude"]){
+        if((merged[key]===undefined||merged[key]===null||merged[key]==="")&&c[key]!==undefined) merged[key]=c[key];
+      }
+    }
+    delete merged._at;
+    out.push(merged);
+  }
+  return out;
+}
+/* 从起点附近的原文里找「X 今年 32 岁」「32 岁的 X」这类明写年龄 */
+function scanAgeFromText(text, names){
+  const body=String(text||"");
+  if(!body) return undefined;
+  for(const raw of (names||[])){
+    const name=importNameKey(raw);
+    if(name.length<2) continue;
+    const esc=name.replace(/[.*+?^${}()|[\]\\]/g,"\\$&");
+    const patterns=[
+      new RegExp(esc+"[^。！？\\n]{0,12}?(\\d{1,2})\\s*岁"),
+      new RegExp("(\\d{1,2})\\s*岁(?:的|时)?"+esc)
+    ];
+    for(const re of patterns){
+      const m=body.match(re);
+      const age=m?Number(m[1]):NaN;
+      if(Number.isFinite(age)&&age>=6&&age<=120) return age;
+    }
+  }
+  return undefined;
+}
+/* 应用人物校对结果：把别名并进规范名，年龄取起点这一刻 */
+function applyImportCharacterFix(list, groups, windowStart=0, nearbyText=""){
+  const byKey=new Map();
+  for(const c of (list||[])) if(c&&c.name) byKey.set(importNameKey(c.name),c);
+  const used=new Set();
+  const out=[];
+  for(const g of (groups||[])){
+    const given=[g?.name,...(g?.aliases||[])].map(importNameKey).filter(Boolean);
+    const members=[];
+    for(const key of given){
+      const c=byKey.get(key);
+      if(c&&!members.includes(c)) members.push(c);
+    }
+    if(!members.length) continue;
+    members.forEach(m=>used.add(importNameKey(m.name)));
+    const base=members.find(m=>importNameKey(m.name)===importNameKey(g.name))||members[0];
+    const merged={...base};
+    for(const m of members){
+      if(m===base) continue;
+      for(const key of ["gender","species","height","weight","appearance","outfit","origin","job","status","goal","voice","wealth","coin","rep","moral","wanted","attrs","combat","knows","attitude"]){
+        if((merged[key]===undefined||merged[key]===null||merged[key]==="")&&m[key]!==undefined) merged[key]=m[key];
+      }
+    }
+    if(String(g.identity||"").trim()) merged.identity=String(g.identity).trim();
+    if(String(g.personality||"").trim()) merged.personality=String(g.personality).trim();
+    const canonical=byKey.get(importNameKey(g.name));
+    let name=canonical?importNameKey(canonical.name):importNameKey(base.name);
+    // 模型偶尔会挑一个原文里根本不用的正式名：起点附近一次都没出现、另一个称呼却很常用时，改用常用称呼
+    if(nearbyText){
+      const hits=value=>value?String(nearbyText).split(importNameKey(value)).length-1:0;
+      const chosenHits=hits(name);
+      const best=members.map(m=>({name:importNameKey(m.name),hits:hits(m.name)}))
+        .sort((a,b)=>b.hits-a.hits)[0];
+      if(chosenHits===0 && best && best.hits>=3) name=best.name;
+    }
+    // 同一个人有「王致远 / 致远 / 小王」多种写法时，优先用完整姓名做卡名
+    const fullMember=members.map(m=>importNameKey(m.name)).find(n=>n.length===3&&!importNicknameOf(n));
+    if(fullMember && (importNicknameOf(name) || fullMember.endsWith(name))) name=fullMember;
+    let age=Number(g.age);
+    // 有全书时间轴样本时，按起点位置取年龄，优先于模型这一次的估计
+    const hasTimeline=members.some(m=>Array.isArray(m.ageSamples)
+      && m.ageSamples.filter(s=>Number.isFinite(Number(s?.age))&&Number(s.age)>=6).length>=2);
+    if(hasTimeline){
+      const sampled=importAgeAt(members,windowStart,Number.isFinite(age)?age:Number(base.age));
+      if(Number.isFinite(sampled)&&sampled>=6&&sampled<=120) age=sampled;
+    }
+    if(!Number.isFinite(age)||age<6||age>120) age=importAgeAt(members,windowStart,Number(base.age));
+    if(!Number.isFinite(age)||age<6||age>120) age=scanAgeFromText(nearbyText,members.flatMap(m=>[m.name,...(m.aliases||[])]));
+    if(Number.isFinite(age)&&age>=6&&age<=120) merged.age=Math.round(age);
+    const ageSamples=importAgeSamples(members);
+    if(ageSamples.length) merged.ageSamples=ageSamples;
+    merged.name=name;
+    const aliases=importCleanAliases([...new Set(members.flatMap(m=>[importNameKey(m.name),...importAliasKeys(m)]).filter(n=>n!==name))],name);
+    if(aliases.length){
+      merged.aliases=aliases;
+      merged.profileAliases=[...new Set([...(merged.profileAliases||[]),...aliases])];
+    }
+    delete merged._at;
+    out.push(merged);
+  }
+  for(const c of (list||[])){
+    if(!c||!c.name||used.has(importNameKey(c.name))) continue;
+    const copy={...c};
+    delete copy._at;
+    out.push(copy);
+  }
+  // 模型有时会把已经并进某人的别名又单独输出一条；最后再按别名/姓名确定性并一次
+  return normalizeImportedCharacters(out, nearbyText, "", {windowStart});
+}
+/* 让模型按全书 0/25/50/75/95% 的位置给同一人物一组年龄，存成 ageSamples。
+   之后的每个进入点只按位置取对应年龄，避免 25% 和 75% 各问一次、年龄来回跳。 */
+const TIMELINE_POSITIONS = [0, 0.25, 0.5, 0.75, 0.95];
+const timelineCalibrationCache = new Map();
+function normalizeTimelineAges(ages){
+  const out=[];
+  let last=0;
+  for(const raw of (Array.isArray(ages)?ages:[]).slice(0,TIMELINE_POSITIONS.length)){
+    const n=Number(raw);
+    if(!Number.isFinite(n)||n<6||n>120){ out.push(undefined); continue; }
+    const age=Math.max(last||0, Math.round(n));
+    last=age;
+    out.push(age);
+  }
+  return out;
+}
+function applyTimelineAges(characters, rows, textLength){
+  if(!Array.isArray(rows)||!rows.length) return characters;
+  const len=Math.max(1,Number(textLength)||1);
+  const byName=new Map();
+  for(const c of (characters||[])){
+    if(!c||!c.name) continue;
+    byName.set(importNameKey(c.name),c);
+    for(const alias of importAliasKeys(c)) if(!byName.has(alias)) byName.set(alias,c);
+  }
+  for(const row of rows){
+    const c=byName.get(importNameKey(row?.name));
+    if(!c) continue;
+    let ages=normalizeTimelineAges(row.ages);
+    // 原文开头已经明确的年龄是硬锚点，时间轴不能把它改小
+    const startAge=importAgeAt([c],0,Number(c.age));
+    if(Number.isFinite(startAge)&&startAge>=6&&startAge<=120){
+      ages=normalizeTimelineAges([Math.max(startAge,ages[0]||0),...ages.slice(1)]);
+    }
+    const samples=[];
+    ages.forEach((age,i)=>{
+      if(!Number.isFinite(age)) return;
+      samples.push({at:Math.floor(len*TIMELINE_POSITIONS[i]),age});
+    });
+    if(samples.length>=2){
+      c.ageSamples=samples;
+      c.age=samples[0].age;
+      c.ageTimeline=true;
+    }else if(samples.length===1 && !Number.isFinite(Number(c.age))){
+      c.age=samples[0].age;
+      c.ageSamples=samples;
+    }
+  }
+  return characters;
+}
+function normalizeStoryEra(parsed, text){
+  const era=String(parsed?.era||"").trim().slice(0,120);
+  let year=Number(parsed?.startYear);
+  const currentYear=new Date().getFullYear();
+  if(!Number.isFinite(year)||year<1||year>2200) year=null;
+  const eraYear=yearFromEraText(era);
+  if(eraYear && (!year || year>=currentYear)) year=eraYear;
+  if(!year) year=inferStartYearFromText(String(text||""));
+  return {era,startYear:year||null};
+}
+function applyStoryEra(full, meta){
+  if(!full || !meta) return;
+  if(!full.bible || typeof full.bible!=="object") full.bible={};
+  if(meta.era) full.bible.era=String(meta.era).slice(0,120);
+  if(Number.isFinite(Number(meta.startYear)) && Number(meta.startYear)>=1 && Number(meta.startYear)<=2200){
+    full.bible.startYear=Math.round(Number(meta.startYear));
+  }
+}
+async function calibrateImportedTimeline(full, characters, signal){
+  const id=String(full?.id||full?.title||"");
+  const text=String(full?.text||"");
+  if(!id || !text || !Array.isArray(characters) || !characters.length) return characters;
+  if(timelineCalibrationCache.has(id)){
+    const meta=timelineCalibrationCache.get(id);
+    applyStoryEra(full,meta);
+    return applyTimelineAges(characters,meta.rows,text.length);
+  }
+  const storeKey="tavern_age_timeline_v4:"+id;
+  try{
+    const saved=JSON.parse(localStorage.getItem(storeKey)||"null");
+    if(saved && !Array.isArray(saved) && Array.isArray(saved.rows)){
+      timelineCalibrationCache.set(id,saved);
+      applyStoryEra(full,saved);
+      return applyTimelineAges(characters,saved.rows,text.length);
+    }
+  }catch(e){}
+  const excerptAt=pct=>{
+    const at=Math.max(0,Math.min(Math.max(0,text.length-1200), Math.floor(text.length*pct)));
+    return {pct:Math.round(pct*100),at,text:text.slice(at,at+1500)};
+  };
+  const excerpts=TIMELINE_POSITIONS.map(excerptAt);
+  const sys=`你是小说人物与时代校对助手。下面给出同一部书在全书 0%、25%、50%、75%、95% 位置的原文片段，以及候选人物。请按故事时间顺序，为每个候选人物给出这五个位置的年龄，同时判断故事开始时的时代与年份。只输出 JSON：
+{"era":"时代与地区，例如 2000年代中国南方小城","startYear":2006,"characters":[{"name":"候选中的规范名","ages":[age0,age1,age2,age3,age4]}]}
+规则：
+- startYear 必须是故事开始时的四位年份，不是结局年份，也不是系统今天（2026）。按原文里的手机型号、通讯方式、物价、社会事件、器物、衣着和语言推断；原文没明说也要选一个符合器物的合理年份，例如诺基亚手机/录像机/录音笔通常不是 2026，微信/二维码/外卖才接近 2020 年代。
+- era 写清年代与地域；古代/架空写明朝代或地域，startYear 可填故事内年份或 null。
+- 每一条人物必须对应候选人物，不得编造新人物；覆盖所有主要人物，一条不漏。
+- ages 必须是 5 个 6~120 的整数，不能省略或写 null。
+- 年龄随位置不下降（可以不变）；除非原文明确是倒叙或回忆，否则不要越到后面越年轻。
+- 原文没写年龄时，按这个阶段的身份、辈分和处境推断；父母要比子女年长，侄女要比叔伯年轻。
+- 不要把所有人写成同一年龄，也不要直接复制候选里的单一旧年龄。`;
+  try{
+    const content=await callLLM([
+      {role:"system",content:sys},
+      {role:"user",content:JSON.stringify({
+        characters:(characters||[]).map(c=>({name:c.name,aliases:c.aliases||[],age:c.age,identity:c.identity})),
+        excerpts
+      },null,1)}
+    ], signal, null, {temperature:0.2});
+    const parsed=extractJSON(content);
+    const rows=(Array.isArray(parsed?.characters)?parsed.characters:[])
+      .map(r=>({name:importNameKey(r.name),ages:normalizeTimelineAges(r.ages)}))
+      .filter(r=>r.name && r.ages.filter(Number.isFinite).length>=2);
+    const storyEra=normalizeStoryEra(parsed,text);
+    if(!rows.length && !storyEra.era && !storyEra.startYear) return characters;
+    const payload={era:storyEra.era,startYear:storyEra.startYear,rows};
+    timelineCalibrationCache.set(id,payload);
+    try{ localStorage.setItem(storeKey,JSON.stringify(payload)); }catch(e){}
+    applyStoryEra(full,payload);
+    return applyTimelineAges(characters,rows,text.length);
+  }catch(e){ return characters; }
+}
+/* 让模型按起点校对「同一人的别名 / 当前年龄」。只用于导入的小说，结果按书与起点缓存。 */
+const entryCharacterFixCache=new Map();
+async function reconcileImportedCharacters(full, characters, opts={}, signal){
+  const windowStart=Number(opts.windowStart)||0;
+  const cacheKey=(full.id||full.title||"book")+"::"+windowStart;
+  if(entryCharacterFixCache.has(cacheKey)) return entryCharacterFixCache.get(cacheKey);
+  const storeKey="tavern_entry_chars_v8:"+cacheKey;
+  try{
+    const saved=JSON.parse(localStorage.getItem(storeKey)||"null");
+    if(Array.isArray(saved)&&saved.length){ entryCharacterFixCache.set(cacheKey,saved); return saved; }
+  }catch(e){}
+  const excerpt=String(full.text||"").slice(Math.max(0,windowStart-1500),windowStart+9000);
+  if(!excerpt) return null;
+  const sys=`你是小说人物校对助手。下面给出同一部书的候选人物（来自全书分析，可能把同一人的不同称呼、不同年龄拆成了多条），以及所选起点附近的原文。请按起点这一刻校对人物，只输出 JSON：
+{"characters":[{"name":"起点附近最常用的称呼（必须是候选中的名字）","aliases":["候选中的其他称呼"],"age":年龄整数,"identity":"身份与处境","personality":"性格"}]}
+规则：
+- 输出必须覆盖候选里的每一个人，一条不漏；每一条都必须写 age 整数（6~120），即使原文没写，也要按此人这个阶段的身份、辈分与处境推断，不能省略。
+- 只合并确实是同一个人的条目（全名与简称、本名与外号）；只是同姓、亲属或关系相近的不同人不要合并。
+- age 以起点附近原文为准；原文没写就按此人这个阶段的身份与处境推断，绝不能沿用后文老年或少年时期的年龄。辈分要合理：侄女不能比叔伯年长，父母应比子女年长。
+- 每一条都必须对应候选人物，不得编造新人物；拿不准时保留原样、aliases 留空。
+- identity 与 personality 只在需要纠正时填写，否则留空。`;
+  try{
+    const content=await callLLM([
+      {role:"system",content:sys},
+      {role:"user",content:JSON.stringify({
+        entry:opts.entryTitle||"",
+        characters:(characters||[]).map(c=>({name:c.name,aliases:c.aliases||[],age:c.age,identity:c.identity,job:c.job,personality:c.personality}))
+      })+"\n\n起点附近原文：\n"+excerpt}
+    ], signal, null, {temperature:0.2});
+    const parsed=extractJSON(content);
+    const groups=Array.isArray(parsed?.characters)?parsed.characters:[];
+    if(!groups.length) return null;
+    const fixed=applyImportCharacterFix(characters,groups,windowStart,excerpt);
+    if(!fixed.length) return null;
+    entryCharacterFixCache.set(cacheKey,fixed);
+    try{ localStorage.setItem(storeKey,JSON.stringify(fixed)); }catch(e){}
+    return fixed;
+  }catch(e){ return null; }
+}
+function playerCharacterGroup(characters, playerName){
+  const key=importNameKey(playerName);
+  if(!key) return null;
+  return (characters||[]).find(c=>{
+    const names=[importNameKey(c.name),...(c.aliases||[]).map(importNameKey),...(c.profileAliases||[]).map(importNameKey)];
+    return names.some(n=>n && (n===key || (n.length>=2 && key.includes(n)) || (n.length>=2 && n.includes(key))));
+  }) || null;
+}
+
 /* 根据前文让 AI 生成可扮演的角色卡 */
 async function showRoleCards(full, beforeText, stillHere, statusEl, opts = {}){
   const card = $("card");
@@ -1710,10 +2695,11 @@ async function showRoleCards(full, beforeText, stillHere, statusEl, opts = {}){
 {"roles":[{"name":"角色姓名（原著真实人物）","gender":"男/女（按原著判断）","species":"人类/动物/外星人/妖怪/机械等","age":年龄整数,"height":身高cm整数,"weight":体重kg整数,"appearance":"发型发色、眼睛、肤色、体型、疤痕/义肢/非人特征","outfit":"当前衣着与随身装备","identity":"身份与处境（一句话）","personality":"性格与语气特点（一句话）","hook":"以该角色进入时的开场切入点（一句话，紧接前文结尾）","attrs":{"iq":50,"physique":50,"charm":50,"willpower":50,"agility":50},"income":每日收入（整数，按原著时代与身份）,"coin":初始资金（整数，按原著时代与身份）}]}
 要求：
 - 给出 3 到 6 个可以扮演的角色，优先选原著中在前文里已登场、有分量、能推动故事的人物。
+- 同一个人只出现一次，使用原著中最常用的姓名；全名、简称、小名或外号不要另开一张卡。
 - 姓名必须来自原著，不得编造原著没有的核心人物，不得改名。
 - gender 必须按原著判断（男/女），不得弄错。
 - income（每日收入）与 coin（初始资金）要按原著的时代、身份与家境给合理数值，不同角色差别明显。
-- age、height、weight、appearance、outfit 要按原著人物与时代判断；原文没明说时合理推断，但不要默认 28 岁，也不要把所有角色写成同一副外貌和身材；年龄未知就省略，不要写 0 岁。
+- age、height、weight、appearance、outfit 要按原著人物与时代判断；age 是所选起点这一刻的年龄，原著时间跨度大时不要用后文老年或少年时期的年龄；原文没明说时合理推断，但不要默认 28 岁，也不要把所有角色写成同一副外貌和身材；年龄未知就省略，不要写 0 岁。
 - attrs 是五项初始属性（0~100 绝对值）：iq 智商、physique 体质、charm 魅力、willpower 意志、agility 敏捷。按原著人物的身体、头脑、性情给不同数值，禁止所有人都写 50；文弱书生体质可 25~40，武将/武人 65~85，狡黠人物敏捷可 65~85，意志坚强者 65~85。属性要能体现人物差异，但不要人人都全能。
 - 身份、性格、语气必须忠于原著。
 - hook 要承接前文结尾的处境，让玩家以该角色自然进入。
@@ -1721,23 +2707,57 @@ async function showRoleCards(full, beforeText, stillHere, statusEl, opts = {}){
 ${context}
 ----- 前文结束 -----${entryContext}`;
   let roles = [];
-  const roleKey = (full.id||full.title||"book")+"::"+(Number(opts.windowStart)||0);
-  const roleStoreKey = "tavern_role_cards_v1:"+roleKey;
-  if(!roleCardCache.has(roleKey)){
+  const windowStart = Number(opts.windowStart)||0;
+  // v2：角色卡改为合并别名并按起点校正年龄，旧缓存不再使用
+  const roleKey = "v2::"+(full.id||full.title||"book")+"::"+windowStart;
+  const roleStoreKey = "tavern_role_cards_v2:"+roleKey;
+  const hasBibleCharacters = !!(full.bible && Array.isArray(full.bible.characters) && full.bible.characters.length);
+  // 有故事圣经的书每次都从（已按起点校对过的）人物表重建，避免缓存角色卡与人物档案年龄不一致
+  if(!hasBibleCharacters && !roleCardCache.has(roleKey)){
     try{ const saved=JSON.parse(localStorage.getItem(roleStoreKey)||"null"); if(Array.isArray(saved)) roleCardCache.set(roleKey,saved); }catch(e){}
   }
-  if(roleCardCache.has(roleKey)) roles = roleCardCache.get(roleKey);
+  if(!hasBibleCharacters && roleCardCache.has(roleKey)) roles = roleCardCache.get(roleKey);
   // 有原文「故事圣经」时，直接用原著真实人物做角色卡，不再让 AI 现编
-  const nearbyStart = Math.max(0,(Number(opts.windowStart)||0)-2000);
-  const nearbyText = opts.entryTitle ? full.text.slice(nearbyStart,nearbyStart+1800) : full.text.slice(0,18000);
-  if(!roles.length && full.bible && Array.isArray(full.bible.characters) && full.bible.characters.length){
-    const nearbyRoles = full.bible.characters.filter(c=>c && c.name && nearbyText.includes(c.name));
-    const source = nearbyRoles.length ? nearbyRoles : (opts.entryTitle ? [] : full.bible.characters);
+  const nearbyStart = Math.max(0,windowStart-2000);
+  const nearbyText = opts.entryTitle ? full.text.slice(nearbyStart,windowStart+12000) : full.text.slice(0,18000);
+  const isImportedBook = !/^novel_[a-z]+$/.test(String(full.id||""));
+  if(!roles.length && hasBibleCharacters){
+    let characters = full.bible.characters;
+    // 导入的小说：先用起点原文合并别名，再按全书时间轴校准年龄
+    if(isImportedBook){
+      status.textContent = "正在核对人物别名与起点年龄……";
+      const fixed = await reconcileImportedCharacters(full, characters, opts, signal.signal);
+      if(!here()) return;
+      if(fixed) characters = fixed;
+      characters = normalizeImportedCharacters(characters, nearbyText, "", {windowStart});
+      full.bible.characters = characters;
+      status.textContent = "正在按全书时间轴校准人物年龄……";
+      characters = await calibrateImportedTimeline(full, characters, signal.signal);
+      if(!here()) return;
+      for(const c of characters){
+        if(Array.isArray(c.ageSamples)&&c.ageSamples.length>=2){
+          const age=importAgeAt([c],windowStart,Number(c.age));
+          if(Number.isFinite(age)&&age>=6&&age<=120) c.age=age;
+        }
+      }
+      full.bible.characters = characters;
+    }
+    if(isImportedBook && !characters.some(c=>c && ((c.aliases||[]).length || (c.profileAliases||[]).length))){
+      characters = normalizeImportedCharacters(characters, nearbyText, "", {windowStart});
+      full.bible.characters = characters;
+    }
+    const mentioned = c=>{
+      const names=[c.name,...(c.aliases||[]),...(c.profileAliases||[])];
+      return names.some(n=>n && nearbyText.includes(n));
+    };
+    const nearbyRoles = characters.filter(c=>c && c.name && mentioned(c));
+    const source = nearbyRoles.length ? nearbyRoles : (opts.entryTitle ? [] : characters);
     roles = source.slice(0,6).map(c=>({
       name:c.name, gender:c.gender||"", species:c.species||"", age:c.age,
       height:c.height, weight:c.weight, appearance:c.appearance||"", outfit:c.outfit||"", origin:c.origin||"",
       identity:c.identity||"", personality:c.personality||"", attrs:normalizeStartAttrs(c.attrs)||undefined,
-      hook:opts.entryTitle ? "从「"+opts.entryTitle+"」开场，以「"+c.name+"」的身份行动"
+      aliases:importCleanAliases(c.aliases||c.profileAliases||[], c.name).length?importCleanAliases(c.aliases||c.profileAliases||[], c.name):undefined,
+      hook:opts.entryTitle ? "按原著身份在起点附近自然进入"
         : "以「"+c.name+"」的身份，从前情结尾处自然进入"
     }));
   }
@@ -1764,9 +2784,28 @@ ${context}
       roles = Array.isArray(obj?.roles) ? obj.roles.filter(r=>r && r.name) : [];
     }catch(e){ roles = []; }
   }
+  if(roles.length && isImportedBook){
+    // 模型或旧缓存偶发把同一人拆成「全名 / 简称」两张卡，显示前再并一次
+    roles = normalizeImportedCharacters(roles, nearbyText, "", {windowStart});
+  }
   if(roles.length){
     status.textContent = "正在补全人物外貌与年龄……";
-    roles = await enrichRoleCards(full,roles,full.text||"",signal.signal);
+    roles = await enrichRoleCards(full,roles,nearbyText||full.text||"",signal.signal);
+    // 把补全后的角色资料写回故事圣经，保证开场人物档案与角色卡同一套年龄/外貌
+    if(isImportedBook && hasBibleCharacters && Array.isArray(full.bible?.characters)){
+      const byKey=new Map();
+      for(const c of full.bible.characters){
+        for(const n of [c.name,...(c.aliases||[]),...(c.profileAliases||[])]) byKey.set(importNameKey(n),c);
+      }
+      for(const r of roles){
+        const c=byKey.get(importNameKey(r.name));
+        if(!c) continue;
+        for(const key of ["age","gender","species","height","weight","appearance","outfit","origin","identity","personality"]){
+          const value=r[key];
+          if(value!==undefined && value!==null && value!=="") c[key]=value;
+        }
+      }
+    }
     roleCardCache.set(roleKey, roles);
     try{ localStorage.setItem(roleStoreKey, JSON.stringify(roles)); }catch(e){}
   }
@@ -1837,7 +2876,7 @@ ${context}
         $("btn-back").disabled = true;
         status.textContent = "正在进入故事……";
         const role = {name:String(r.name), gender:String(r.gender||""), species:String(r.species||""), origin:String(r.origin||""), age:Number.isFinite(Number(r.age))&&Number(r.age)>0?Math.round(Number(r.age)):undefined, height:Number.isFinite(Number(r.height))?Math.max(30,Math.round(Number(r.height))):undefined, weight:Number.isFinite(Number(r.weight))?Math.max(2,Math.round(Number(r.weight))):undefined, appearance:String(r.appearance||""), outfit:String(r.outfit||""), identity:String(r.identity||""), personality:String(r.personality||""), hook:String(r.hook||""), attrs:normalizeStartAttrs(r.attrs)||undefined, income:Number.isFinite(Number(r.income))?Math.max(0,Math.round(Number(r.income))):undefined, coin:Number.isFinite(Number(r.coin))?Math.max(0,Math.round(Number(r.coin))):undefined};
-        const worldStart = [opts.entryTitle,role.name+(role.hook ? "："+role.hook : "")].filter(Boolean).join(" · ");
+        const worldStart = [opts.entryTitle,role.name+(role.hook ? "："+String(role.hook).slice(0,120) : "")].filter(Boolean).join(" · ");
         try{
           await createJourney(full.name, (opts.worldText || context), opts.genre||"", here, {
             worldStart, title:full.title, author:full.author, role, summary:full.summary||"",
@@ -1880,11 +2919,11 @@ ${source}
 /* 为上传/粘贴的小说生成结构化「故事圣经」：概要、人物、关系、伏笔、锚点 */
 async function generateWorldBible(text, onProgress){
   const CHUNK_SYS = `你是文学分析助手。阅读给定的小说原文片段，只输出一个 JSON 对象，不要任何多余文字。格式：
-{"summary":"本段剧情梗概（200~400字）","characters":[{"name":"人物姓名（原文真实姓名）","gender":"男/女","species":"人类/动物/妖怪/机械等","age":30,"height":170,"weight":65,"identity":"身份与处境","job":"职业或谋生方式","appearance":"发型发色、眼睛、肤色、体型、疤痕等可观察特征","outfit":"当前衣着与随身装备","origin":"地域/族裔/时代","personality":"性格","voice":"说话习惯/称呼","goal":"动机","status":"感情/婚姻状态","attitude":"对主要人物的态度","knows":"此人目前知道的关键事实","wealth":"财产状况","coin":0,"rep":0,"moral":0,"wanted":0,"attrs":{"iq":0,"physique":0,"charm":0,"willpower":0,"agility":0}}],"relationships":[{"a":"人物A","b":"人物B","relation":"亲属/朋友/恋人/夫妻/仇敌/主仆等","aff":0,"desire":0}],"foreshadowing":["伏笔或未解线索"],"timeline":["关键事件"]}
-要求：姓名必须来自原文；没有的字段可省略，年龄未知就省略或写 null，绝不能写 0 岁；aff/desire 是 0~100 的估计；attrs 是五项属性 0~100 的绝对值，按人物身体、头脑、性情给不同数值，不要全部写 50；不要编造原文没有的核心人物。`;
+{"summary":"本段剧情梗概（200~400字）","characters":[{"name":"人物姓名（原文真实姓名）","aliases":["原文中的其他称呼、简称或外号"],"gender":"男/女","species":"人类/动物/妖怪/机械等","age":30,"height":170,"weight":65,"identity":"身份与处境","job":"职业或谋生方式","appearance":"发型发色、眼睛、肤色、体型、疤痕等可观察特征","outfit":"当前衣着与随身装备","origin":"地域/族裔/时代","personality":"性格","voice":"说话习惯/称呼","goal":"动机","status":"感情/婚姻状态","attitude":"对主要人物的态度","knows":"此人目前知道的关键事实","wealth":"财产状况","coin":0,"rep":0,"moral":0,"wanted":0,"attrs":{"iq":0,"physique":0,"charm":0,"willpower":0,"agility":0}}],"relationships":[{"a":"人物A","b":"人物B","relation":"亲属/朋友/恋人/夫妻/仇敌/主仆等","aff":0,"desire":0}],"foreshadowing":["伏笔或未解线索"],"timeline":["关键事件"]}
+要求：姓名必须来自原文；同一个人只写一次，aliases 填原文里出现的全名、简称、小名或外号（没有就留空）；age 填这个片段里的年龄；没有的字段可省略，年龄未知就省略或写 null，绝不能写 0 岁；aff/desire 是 0~100 的估计；attrs 是五项属性 0~100 的绝对值，按人物身体、头脑、性情给不同数值，不要全部写 50；不要编造原文没有的核心人物。`;
   const FINAL_SYS = `你是文学编辑。根据给定的分段分析，整理成一部书的「故事圣经」，只输出一个 JSON 对象。格式：
-{"summary":"全书概要（600~900字，覆盖主线、人物命运与结局；若原文未完，说明现有文本到哪为止）","ending":"现有文本的收束或未完成状态（200字内）","anchors":["必须始终成立、不可违背的核心事实（5~12条）"],"themes":["主题关键词"],"tone":"整体文风与基调"}
-只依据给出的分析，不要编造重大情节。`;
+{"summary":"全书概要（600~900字，覆盖主线、人物命运与结局；若原文未完，说明现有文本到哪为止）","ending":"现有文本的收束或未完成状态（200字内）","anchors":["必须始终成立、不可违背的核心事实（5~12条）"],"themes":["主题关键词"],"tone":"整体文风与基调","era":"时代与地区（例如：2000年代中国南方小城、1930年代上海、北宋汴京）","startYear":故事开始时的四位年份（整数，无法判断可写 null）}
+要求：era 与 startYear 要按原文中的手机型号、通讯方式、物价、社会事件、器物、衣着和语言推断；startYear 是故事开始时的年份，不是结局年份，也不是今天。故事若跨多年，给开头的年份；原文没明说也要选一个符合器物的合理年份，不要默认 2026。古代/架空可给故事内年份或 null。只依据给出的分析，不要编造重大情节。`;
   const size = 40000;
   const chunks = [];
   for(let i=0;i<text.length;i+=size) chunks.push(text.slice(i,i+size));
@@ -1913,18 +2952,31 @@ async function generateWorldBible(text, onProgress){
     }
   }
   await Promise.all(Array.from({length:Math.min(3,totalChunks)}, analyzeChunk));
-  const byName = new Map();
-  for(const a of analyses) for(const c of (a.characters||[])){
-    if(!c || !c.name) continue;
-    const prev = byName.get(c.name) || {};
-    byName.set(c.name, {...prev, ...Object.fromEntries(Object.entries(c).filter(([,v])=>v!=="" && v!==undefined && v!==null))});
-  }
+  const collected = [];
+  analyses.forEach((a,idx)=>{
+    for(const c of (a.characters||[])){
+      if(!c || !c.name) continue;
+      collected.push({...c,_at:idx*size});
+    }
+  });
+  // 按别名合并同一个人；年龄保留各分段的位置，进入时再按起点取对应年龄
+  const characters = normalizeImportedCharacters(collected, text.slice(0,20000), "", {windowStart:0});
+  const canonicalName = new Map();
+  for(const c of characters) for(const n of [c.name,...(c.aliases||[])]) canonicalName.set(importNameKey(n),c.name);
+  const fixRelName = name=>{
+    const key=importNameKey(name);
+    if(canonicalName.has(key)) return canonicalName.get(key);
+    const hit=[...canonicalName.entries()].find(([k])=>k.length>=2&&key.length>=2&&(key.includes(k)||k.includes(key)));
+    return hit?hit[1]:String(name||"").trim();
+  };
   const rels = new Map();
   for(const a of analyses) for(const r of (a.relationships||[])){
     if(!r || !r.a || !r.b) continue;
-    const key = [r.a,r.b].sort().join("|");
-    const prev = rels.get(key) || {a:r.a,b:r.b,relation:"",aff:0,desire:0};
-    rels.set(key, {...prev, relation:r.relation||prev.relation, aff:Math.max(prev.aff||0, r.aff||0), desire:Math.max(prev.desire||0, r.desire||0)});
+    const A=fixRelName(r.a), B=fixRelName(r.b);
+    if(!A || !B || A===B) continue;
+    const key = [A,B].sort().join("|");
+    const prev = rels.get(key) || {a:A,b:B,relation:"",aff:0,desire:0};
+    rels.set(key, {...prev, a:A, b:B, relation:r.relation||prev.relation, aff:Math.max(prev.aff||0, r.aff||0), desire:Math.max(prev.desire||0, r.desire||0)});
   }
   const foreshadowing = [...new Set(analyses.flatMap(a=>a.foreshadowing||[]))].slice(0,30);
   const timeline = [...new Set(analyses.flatMap(a=>a.timeline||[]))].slice(0,40);
@@ -1934,7 +2986,7 @@ async function generateWorldBible(text, onProgress){
   try{
     const finalRaw = await callLLM([
       {role:"system",content:FINAL_SYS},
-      {role:"user",content:JSON.stringify({chunkSummaries, characters:[...byName.values()], relationships:[...rels.values()], foreshadowing, timeline}, null, 1)}
+      {role:"user",content:JSON.stringify({chunkSummaries, characters, relationships:[...rels.values()], foreshadowing, timeline}, null, 1)}
     ]);
     final = extractJSON(finalRaw);
   }catch(e){ final = {summary:chunkSummaries.join("\n"), anchors:[], ending:"", themes:[], tone:""}; }
@@ -1944,20 +2996,81 @@ async function generateWorldBible(text, onProgress){
     anchors: (final.anchors||[]).slice(0,16),
     themes: final.themes||[],
     tone: final.tone||"",
-    characters: [...byName.values()].slice(0,24),
+    era: String(final.era||"").slice(0,120),
+    startYear: (()=>{ const y=Number(final.startYear); return Number.isFinite(y)&&y>=1&&y<=2200?Math.round(y):null; })(),
+    characters: characters.slice(0,24),
     relationships: [...rels.values()].slice(0,40),
     foreshadowing, timeline, chapterSummaries: chunkSummaries,
     generatedAt: Date.now()
   };
 }
 
+/* 小说文件常见 UTF-8 与 GBK/GB18030 混用：先按 BOM / 严格 UTF-8 判断，失败再按 GB18030 解码。
+   否则 GBK 文件会被当成 UTF-8，整本书变成乱码。 */
+function decodeFileBuffer(buffer){
+  const bytes = new Uint8Array(buffer||[]);
+  if(!bytes.length) return "";
+  if(bytes[0]===0xEF && bytes[1]===0xBB && bytes[2]===0xBF){
+    return new TextDecoder("utf-8").decode(bytes.subarray(3));
+  }
+  if(bytes[0]===0xFF && bytes[1]===0xFE){
+    return new TextDecoder("utf-16le").decode(bytes.subarray(2));
+  }
+  if(bytes[0]===0xFE && bytes[1]===0xFF){
+    return new TextDecoder("utf-16be").decode(bytes.subarray(2));
+  }
+  try{
+    return new TextDecoder("utf-8",{fatal:true}).decode(bytes);
+  }catch(e){}
+  try{
+    return new TextDecoder("gb18030").decode(bytes);
+  }catch(e){
+    return new TextDecoder("gbk").decode(bytes);
+  }
+}
+/* 上传的小说没有现成的 chapters 字段：在进入页按行识别「第X章/回/节」与纯数字章节号。
+   章名和正文粘在同一行时只取章节标记，避免把整段正文当成章名。 */
+function detectChapters(text){
+  const body=String(text||"");
+  if(!body) return [];
+  const named=[], numeric=[];
+  let offset=0;
+  for(const raw of body.split("\n")){
+    const line=raw.endsWith("\r")?raw.slice(0,-1):raw;
+    const t=line.trim();
+    if(t){
+      const marker=t.match(/^第[零一二三四五六七八九十百千万两0-9０-９]+[章节回卷部篇]/);
+      if(marker){
+        const after=t.slice(marker[0].length);
+        const titled=after && /^[\s、:：.．·—-]/.test(after) && t.length<=40;
+        named.push({title:(titled?t:marker[0]).slice(0,60),offset});
+      }else if(/^\d{1,4}$/.test(t)){
+        numeric.push({n:Number(t),title:"第"+t+"章",offset});
+      }
+    }
+    offset += raw.length + 1;
+  }
+  let chapters=named;
+  if(numeric.length>=5){
+    let increasing=0;
+    for(let i=1;i<numeric.length;i++) if(numeric[i].n>numeric[i-1].n) increasing++;
+    if(increasing/(numeric.length-1)>=0.7) chapters=chapters.concat(numeric);
+  }
+  chapters.sort((a,b)=>a.offset-b.offset);
+  const out=[];
+  for(const c of chapters){
+    if(out.length && Math.abs(out[out.length-1].offset-c.offset)<2) continue;
+    out.push(c);
+  }
+  return out.length>=3 ? out.slice(0,400) : [];
+}
 function readFileText(file,onProgress){
   return new Promise((resolve,reject)=>{
     const reader = new FileReader();
     reader.onprogress = event=>{ if(event.lengthComputable) onProgress?.(Math.round(event.loaded/event.total*100)); };
-    reader.onload = ()=>resolve(String(reader.result||""));
+    reader.onload = ()=>resolve(decodeFileBuffer(reader.result));
     reader.onerror = ()=>reject(reader.error||new Error("文件读取失败"));
-    reader.readAsText(file);
+    reader.readAsArrayBuffer(file);
   });
 }
 function importTitleFromFile(fileName){
@@ -2128,6 +3241,10 @@ function journeyRole(value){
   }
   const attrs = normalizeStartAttrs(value.attrs);
   if(attrs) role.attrs = attrs;
+  if(Array.isArray(value.aliases)){
+    role.aliases = [...new Set(value.aliases.map(a=>String(a||"").trim().slice(0,60)).filter(Boolean))].slice(0,8);
+    if(!role.aliases.length) delete role.aliases;
+  }
   return role;
 }
 
@@ -2148,7 +3265,9 @@ function bibleSectionEvidence(b,windowStart){
 
 function storyBibleForState(b,windowStart){
   return {summary:b.summary||"",ending:b.ending||"",tone:b.tone||"",themes:b.themes||[],
-    foreshadowing:b.foreshadowing||[],sectionEvidence:bibleSectionEvidence(b,windowStart)};
+    foreshadowing:b.foreshadowing||[],sectionEvidence:bibleSectionEvidence(b,windowStart),
+    era:b.era||"",startYear:Number.isFinite(Number(b.startYear))?Number(b.startYear):null,
+    background:b.background||""};
 }
 
 function startJourney(world,openOnEntry = true){
@@ -2158,7 +3277,7 @@ function startJourney(world,openOnEntry = true){
   // 导入/粘贴的长文本只做保守判定（明显恋爱线才标恋爱）。不要用关键词猜悬疑/恐怖，
   // 否则一部普通都市小说只要出现一次「案件/失踪」就会被整篇当成悬疑反复审细节。
   const inferredGenre = world.genre || (world.text ? guessImportGenre(world.text) : "");
-  S = {...DEFAULT_STATE(),ai:true,infiniteMode:Boolean(world.infiniteMode),species:world.species||(world.role&&world.role.species)||"",world:world.text||"",worldSource:world.source||"",worldName:world.name||world.title||"",worldStart:world.worldStart||"",worldRole:world.role||null,worldSummary:world.summary||"",worldWindow:world.windowStart||0,worldId:world.id,bookId:world.bookId||"",builtinId:world.builtinId||"",genre:inferredGenre};
+  S = {...DEFAULT_STATE(),ai:true,infiniteMode:Boolean(world.infiniteMode),species:world.species||(world.role&&world.role.species)||"",world:world.text||"",worldSource:world.source||"",worldName:world.name||world.title||"",worldStart:world.worldStart||"",worldRole:world.role||null,worldSummary:world.summary||"",worldWindow:world.windowStart||0,worldId:world.id,bookId:world.bookId||"",builtinId:world.builtinId||"",genre:inferredGenre,backgroundKey:world.backgroundKey||""};
   activeBuiltinBible = S.builtinId && world.bible ? world.bible : null;
   if(typeof ensureTimelineState==="function") ensureTimelineState(S);
   S.romanceMode = computeRomanceMode(S);
@@ -2182,7 +3301,7 @@ function startJourney(world,openOnEntry = true){
     for(const key of START_ATTR_KEYS) S[key] = attrs[key];
     S.hpMax = clamp(Math.round(80 + (S.physique||50)*0.4), 40, 140);
     S.hp = S.hpMax;
-    S.playerIdentity = { name:String(world.role.name||""), identity:String(world.role.identity||""), desc:String(world.role.personality||"") };
+    S.playerIdentity = { name:String(world.role.name||""), identity:String(world.role.identity||""), desc:String(world.role.personality||""), aliases:Array.isArray(world.role.aliases)?[...new Set(world.role.aliases)]:undefined };
   }
   // 若有原著「故事圣经」，用真实人物、关系、锚点初始化，提升还原度
   if(world.bible && typeof world.bible==="object"){
@@ -2205,11 +3324,17 @@ function startJourney(world,openOnEntry = true){
         hp:Number.isFinite(Number(c.hp))?Math.round(Number(c.hp)):undefined,
         attrs:normalizeStartAttrs(c.attrs)||undefined, combat:c.combat||null,
         adult:Number.isFinite(Number(c.age))?Number(c.age)>=18:undefined,
+        aliases:importCleanAliases(c.aliases||[], c.name).length?importCleanAliases(c.aliases||[], c.name):undefined,
+        profileAliases:importCleanAliases(c.profileAliases||[], c.name).length?importCleanAliases(c.profileAliases||[], c.name):undefined,
+        ageSamples:Array.isArray(c.ageSamples)&&c.ageSamples.length?c.ageSamples:undefined,
         desire:0, links:[]
       })).map(c=>ensureNpcDefaults(c,S));
-      const byName = new Map(S.cast.map(c=>[c.name,c]));
+      const byName = new Map();
+      for(const c of S.cast){
+        for(const n of [c.name,...(c.profileAliases||[]),...(c.aliases||[])]) byName.set(importNameKey(n),c);
+      }
       for(const r of (b.relationships||[])){
-        const A = byName.get(r.a), B = byName.get(r.b);
+        const A = byName.get(importNameKey(r.a)), B = byName.get(importNameKey(r.b));
         if(!A || !B || A===B) continue;
         const link = { relation:r.relation||"", aff:Number.isFinite(r.aff)?r.aff:undefined, desire:Number.isFinite(r.desire)?r.desire:undefined };
         (A.links = A.links||[]).push({ name:B.name, ...link });
@@ -2217,11 +3342,24 @@ function startJourney(world,openOnEntry = true){
       }
     }
     S.worldBible = storyBibleForState(b, S.worldWindow);
+    if(S.worldBible.era && !S.environment.era) S.environment.era = String(S.worldBible.era).slice(0,120);
+    if(S.worldBible.background && !S.environment.background) S.environment.background = String(S.worldBible.background).slice(0,320);
+    if(Number.isFinite(S.worldBible.startYear) && S.worldBible.startYear>=1){
+      S.environment.startYear = S.worldBible.startYear;
+    }
   }
   const selfName = String(S.playerIdentity?.name || S.worldRole?.name || "").trim();
   if(selfName){
-    S.cast = (S.cast||[]).filter(c=>c && c.name!==selfName);
-    S.present = (S.present||[]).filter(n=>n!==selfName);
+    const selfKey = importNameKey(selfName);
+    const selfNames = new Set([selfKey,...(S.worldRole?.aliases||[]),...(S.playerIdentity?.aliases||[])].map(importNameKey).filter(Boolean));
+    const isSelf = value=>{
+      const n=importNameKey(value);
+      if(!n) return false;
+      if(selfNames.has(n)) return true;
+      return n.length>=2 && selfKey.length>=2 && (selfKey.includes(n)||n.includes(selfKey));
+    };
+    S.cast = (S.cast||[]).filter(c=>c && c.name && ![c.name,...(c.profileAliases||[]),...(c.aliases||[])].some(isSelf));
+    S.present = (S.present||[]).filter(n=>!isSelf(n));
   }
   if(typeof ensureNpcDefaults==="function") S.cast = dedupeCast((S.cast||[]).map(c=>ensureNpcDefaults(c,S)));
   if(typeof dbBackfillWorld==="function") dbBackfillWorld(S).catch(()=>{});
@@ -2244,6 +3382,7 @@ function startJourney(world,openOnEntry = true){
 }
 function enterStory(){
   migrateLegacyImages(S);
+  applyJourneyBackground();
   npcDetailName = "";
   npcEditName = "";
   playerEditMode = false;
@@ -2436,13 +3575,22 @@ async function loadWorld(id,stillHere){
   journeyOwner = AUTH.username;
   S = {...DEFAULT_STATE(),...save,ai:true,infiniteMode:save.infiniteMode ?? Boolean(world.infiniteMode),species:save.species||(world.role&&world.role.species)||"",world:save.world||world.text||"",worldSource:world.source||"",worldName:world.name,worldId:id,builtinId:world.builtinId||""};
   S.genre = save.genre || world.genre || "";
+  S.backgroundKey = typeof world.backgroundKey==="string" ? world.backgroundKey : (save.backgroundKey || "");
   undoStack = [];
   activeBuiltinBible = S.builtinId && world.bible ? world.bible : null;
   if(typeof ensureTimelineState==="function") ensureTimelineState(S);
   const selfName = String(S.playerIdentity?.name || S.worldRole?.name || "").trim();
   if(selfName){
-    S.cast = (S.cast||[]).filter(c=>c && c.name!==selfName);
-    S.present = (S.present||[]).filter(n=>n!==selfName);
+    const selfKey = importNameKey(selfName);
+    const selfNames = new Set([selfKey,...(S.worldRole?.aliases||[]),...(S.playerIdentity?.aliases||[])].map(importNameKey).filter(Boolean));
+    const isSelf = value=>{
+      const n=importNameKey(value);
+      if(!n) return false;
+      if(selfNames.has(n)) return true;
+      return n.length>=2 && selfKey.length>=2 && (selfKey.includes(n)||n.includes(selfKey));
+    };
+    S.cast = (S.cast||[]).filter(c=>c && c.name && ![c.name,...(c.profileAliases||[]),...(c.aliases||[])].some(isSelf));
+    S.present = (S.present||[]).filter(n=>!isSelf(n));
   }
   if(typeof ensureNpcDefaults==="function") S.cast = dedupeCast((S.cast||[]).map(c=>ensureNpcDefaults(c,S)));
   if(typeof dbBackfillWorld==="function") dbBackfillWorld(S).catch(()=>{});

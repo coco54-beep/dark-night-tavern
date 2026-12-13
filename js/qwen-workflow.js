@@ -9,7 +9,7 @@ const QwenWorkflow = (() => {
     steps: 20,
     useLora: true
   });
-  const dimensions = Object.freeze({ scene: [1024, 704], avatar: [704, 1024] });
+  const dimensions = Object.freeze({ scene: [1024, 704], avatar: [704, 1024], background: [1024, 704] });
   const modelNodes = [
     ["UnetLoaderGGUF", "unet_name", "unet"],
     ["CLIPLoader", "clip_name", "encoder"],
@@ -29,7 +29,7 @@ const QwenWorkflow = (() => {
     return missing.filter(Boolean);
   }
 
-  function create(prompt, negative, kind, seed, models = defaults) {
+  function create(prompt, negative, kind, seed, models = defaults, refs = []) {
     const [width, height] = dimensions[kind];
     const steps = Number.isFinite(Number(models.steps)) ? Math.max(1, Math.round(Number(models.steps))) : 20;
     const graph = {
@@ -49,6 +49,20 @@ const QwenWorkflow = (() => {
     if (models.useLora !== false) {
       graph["9"] = { class_type: "LoraLoaderModelOnly", inputs: { model: ["1", 0], lora_name: models.lora, strength_model: 1 } };
       graph["6"].inputs.model = ["9", 0];
+    }
+    // 角色参考图：Qwen Image 2.1 的文本编码器可以直接吃多张参考图，拼进条件序列
+    if (Array.isArray(refs) && refs.length) {
+      const images = {};
+      refs.slice(0, 16).forEach((filename, index) => {
+        if (!filename) return;
+        const id = "ref" + (index + 1);
+        graph[id] = { class_type: "LoadImage", inputs: { image: filename } };
+        images["image_" + (index + 1)] = [id, 0];
+      });
+      if (Object.keys(images).length) {
+        graph["4"].inputs.images = images;
+        graph["4"].inputs.vae = ["3", 0];
+      }
     }
     return graph;
   }

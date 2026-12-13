@@ -145,6 +145,8 @@ const DEFAULT_STATE = () => ({
   history: [],     // LLM 对话历史 [{role,content}]
   scene: "",       // 当前场景摘要
   sceneImageKey: "",
+  backgroundKey: "", // 当前旅途的背景图键（存于 IndexedDB images）
+  refImage: true,   // 玩家的头像是否作为剧情图参考图
   turn: 0,         // AI 回合计数
   memory: [],      // 长期记忆：关键事实清单
   summary: "",     // 滚动剧情摘要
@@ -570,7 +572,7 @@ async function singleApi(path, { method="GET", body } = {}){
       try{ localStorage.setItem(singleSaveKey(b.id), JSON.stringify(b.save)); }
       catch(e){ throw singleErr(507,"本地存储空间不足，存档保存失败"); }
       const worlds=singleWorlds(); const w=worlds.find(x=>x.id===b.id);
-      if(w){ w.turn=Number.isSafeInteger(b.save.turn)?b.save.turn:0; w.scene=typeof b.save.scene==="string"?b.save.scene.slice(0,150):""; w.finished=!!b.save.ending; w.savedAt=now; try{ saveSingleWorlds(worlds); }catch(error){ /* The individual save has already committed. */ } }
+      if(w){ w.turn=Number.isSafeInteger(b.save.turn)?b.save.turn:0; w.scene=typeof b.save.scene==="string"?b.save.scene.slice(0,150):""; w.finished=!!b.save.ending; w.backgroundKey=typeof b.save.backgroundKey==="string"?b.save.backgroundKey:""; w.savedAt=now; try{ saveSingleWorlds(worlds); }catch(error){ /* The individual save has already committed. */ } }
       return {ok:true};
     }
   }
@@ -1550,7 +1552,8 @@ function refreshSide(){
         + (selfDesc?'<div class="npc-desc">'+escapeHtml(selfDesc)+'</div>':'')+'</div>'
         + '<div class="npc-actions"><button type="button" class="npc-gen" data-self-detail="1">详情</button>'
         + '<button type="button" class="npc-gen" data-gen-player="1">'+(S.avatarKey?"重生成":"生成头像")+'</button>'
-        + '<button type="button" class="npc-gen" data-pick-player="1">选择图片</button></div></div>';
+        + '<button type="button" class="npc-gen" data-pick-player="1">选择图片</button>'
+        + '<button type="button" class="npc-gen" data-ref-player="1">'+(S.refImage===false?"参考图：关":"参考图：开")+'</button></div></div>';
       const selfAttrs = card("你自己", selfCard);
       const socialCards = (S.social||[]).length
         ? card("社会关系",'<div class="qd">'+S.social.map(r=>escapeHtml(r.name+(r.relation?"（"+r.relation+"）":"")+(r.power?" · "+r.power:"")+(r.attitude?" · "+r.attitude:""))).join("<br>")+'</div>')
@@ -1574,7 +1577,7 @@ function refreshSide(){
           c.combat ? ("武力 "+c.combat.power) : ""
         ].filter(Boolean).slice(0,5).join(" · ");
         const desc = [c.appearance,c.outfit].filter(Boolean).join(" · ");
-        return '<div class="npc-card">'+avatar+'<div class="npc-info"><div class="npc-name">'+escapeHtml(c.name)+'</div><div class="npc-meta">'+escapeHtml(meta||"身份未明")+'</div>'+(desc?'<div class="npc-desc">'+escapeHtml(desc)+'</div>':'')+'</div><div class="npc-actions"><button type="button" class="npc-gen" data-npc-detail="'+escapeHtml(c.name)+'">详情</button><button type="button" class="npc-gen" data-gen-avatar="'+escapeHtml(c.name)+'">'+(c.avatarKey?"重生成":"生成头像")+'</button><button type="button" class="npc-gen" data-pick-avatar="'+escapeHtml(c.name)+'">选择图片</button></div></div>';
+        return '<div class="npc-card">'+avatar+'<div class="npc-info"><div class="npc-name">'+escapeHtml(c.name)+'</div><div class="npc-meta">'+escapeHtml(meta||"身份未明")+'</div>'+(desc?'<div class="npc-desc">'+escapeHtml(desc)+'</div>':'')+'</div><div class="npc-actions"><button type="button" class="npc-gen" data-npc-detail="'+escapeHtml(c.name)+'">详情</button><button type="button" class="npc-gen" data-gen-avatar="'+escapeHtml(c.name)+'">'+(c.avatarKey?"重生成":"生成头像")+'</button><button type="button" class="npc-gen" data-pick-avatar="'+escapeHtml(c.name)+'">选择图片</button><button type="button" class="npc-gen" data-ref-image="'+escapeHtml(c.name)+'">'+(c.refImage===false?"参考图：关":"参考图：开")+'</button></div></div>';
       }).join("");
       const groupCards = (S.cast||[]).filter(c=>c && c.name && !c.dead && !c.offstage && c.group).slice(0,8).map(c=>{
         const info = [c.identity || c.job, c.attitude, c.hp<100 ? "受挫" : ""].filter(Boolean).join(" · ");
@@ -1613,6 +1616,24 @@ function refreshSide(){
       });
       body.querySelectorAll("[data-pick-player]").forEach(btn=>{
         btn.onclick = ()=>openAvatarPicker("player");
+      });
+      body.querySelectorAll("[data-ref-image]").forEach(btn=>{
+        btn.onclick = ()=>{
+          const c = (S.cast||[]).find(x=>x && x.name===btn.dataset.refImage);
+          if(!c) return;
+          c.refImage = c.refImage === false;
+          if(typeof saveProgress==="function") saveProgress(true,{allowOpening:true});
+          refreshSide();
+          if(typeof imageToast==="function") imageToast(c.name+(c.refImage===false?"：不用于剧情参考图":"：用于剧情参考图"),2500);
+        };
+      });
+      body.querySelectorAll("[data-ref-player]").forEach(btn=>{
+        btn.onclick = ()=>{
+          S.refImage = S.refImage === false;
+          if(typeof saveProgress==="function") saveProgress(true,{allowOpening:true});
+          refreshSide();
+          if(typeof imageToast==="function") imageToast("主角"+(S.refImage===false?"：不用于剧情参考图":"：用于剧情参考图"),2500);
+        };
       });
       body.querySelectorAll("[data-self-detail]").forEach(btn=>{
         btn.onclick = ()=>{ playerDetail = true; npcDetailName = ""; npcEditName = ""; playerEditMode = false; refreshSide(); };
@@ -1733,19 +1754,49 @@ function refreshSide(){
           : "";
       }catch(e){}
       const paceLabel = {fast:"快进",detailed:"细致",auto:"自动"};
+      const llm = (S.llmMetrics||[]).at(-1);
+      const llmLine = llm
+        ? (llm.outputChars||0)+" 字 / "+(llm.outputTokens||0)+" token / "+(llm.totalMs||0)+"ms / 上限 "+(llm.maxTokens??"?")+(llm.hitMaxTokens?"（被截断）":"")
+        : "无";
       const metricsCard = S.turnStats && S.turnStats.length ? card("生成指标",
         row("最近 "+metrics.length+" 幕平均",metricsAvg+" ms")
         +row("重试率",metricsRetry+"%")
         +row("身份修正",metricsId+" 次")
         +row("JSON 错误",metricsJson+" 次")
         +row("上下文 token",metricsTokens+"（最近一幕 "+((metrics[0]?.contextTokens)||0)+"）")
+        +row("节奏停滞",(S.stallCount||0)+" 幕")
+        +row("同场景连续",(typeof sceneOverstayTurns==="function" ? sceneOverstayTurns(S) : 0)+" 幕")
+        +row("最近推进",String(S.sceneHistory?.at(-1)?.advance||"无").slice(0,80))
+        +row("最近 LLM",llmLine)
         +row("最近重试原因",retryReasonLine)
         +(saveSizeLabel ? row("存档体积",saveSizeLabel+"（保存时自动去重压缩）") : "")
         +row("最近一幕",(metrics[0]?.advanceChars||0)+" 字推进 · "+(metrics[0]?.choices||0)+" 选项 · "+(metrics[0]?.elapsedMinutes||0)+" 分钟")
         +'<div class="qd">'+metrics.map(item=>"第"+item.turn+"幕 · "+Math.round((Number(item.ms)||0)/1000)+"s · 尝试"+(item.attempts||1)+" · "+(item.contextTokens||0)+" token · 推进"+(item.advanceChars||0)+"字 · "+(paceLabel[item.pace]||item.pace||"")+(item.error?" · 失败":"")).join("<br>")+'</div>'
       ) : "";
-      body.innerHTML = goalCardHtml(S) + chapterCard + questCard + loopCards + timelineCard
+      const genreChoices = (typeof GENRES!=="undefined" ? GENRES : [])
+        .map(g=>'<option value="'+escapeHtml(g.id)+'"'+(S.genre===g.id?" selected":"")+'>'+escapeHtml(g.id)+' · '+escapeHtml(g.desc||"")+'</option>').join("");
+      const genreCard = card("当前类型",
+        '<label for="story-genre" style="display:block;font-size:13px;color:var(--muted)">故事类型</label>'
+        +'<select id="story-genre" style="width:100%;min-height:40px;margin-top:6px;background:#1a130c;color:var(--text);border:1px solid var(--border);border-radius:8px;font:inherit">'
+        +'<option value=""'+(S.genre?"":" selected")+'>自动 / 未指定</option>'+genreChoices+'</select>'
+        +'<div class="qd">改类型会立即影响冲突、证据簿、任务与节奏。旧存档如果被误判成悬疑，可以在这里改回。</div>');
+      body.innerHTML = goalCardHtml(S) + genreCard + chapterCard + questCard + loopCards + timelineCard
         + (chapterHistory ? card("篇章回顾",chapterHistory) : "") + closedCards + npcActions + metricsCard;
+      const genreSel = $("story-genre");
+      if(genreSel) genreSel.onchange = ()=>{
+        const nextGenre = genreSel.value;
+        const oldGenre = S.genre || "";
+        const hadClues = (S.investigation?.clues||[]).length;
+        if(nextGenre!=="悬疑" && hadClues && !confirm("切换类型会清空当前的证据簿线索，继续？")){
+          genreSel.value = oldGenre;
+          return;
+        }
+        S.genre = nextGenre;
+        if(nextGenre!=="悬疑") S.investigation = {clues:[],checks:[]};
+        if(typeof computeRomanceMode==="function") S.romanceMode = computeRomanceMode(S);
+        if(typeof saveProgress==="function") saveProgress(true,{allowOpening:true});
+        if(typeof imageToast==="function") imageToast("当前类型已改为："+(S.genre||"自动/未指定"),3000);
+      };
       body.querySelectorAll("[data-timeline]").forEach(btn=>{
         btn.onclick = ()=>{
           if(btn.dataset.timeline===S.timelineId) return;

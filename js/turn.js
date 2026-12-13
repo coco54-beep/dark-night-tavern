@@ -10,7 +10,8 @@ function compactLongRunState(state){
   if(!state || state.turn < 12 || state.turn % 12 !== 0) return;
   if(state.lastCompactTurn === state.turn) return;
   const summary = String(state.summary||"").trim();
-  if(summary){
+  const past = String(state.longTerm||"").trimEnd();
+  if(summary && past!==summary && !past.endsWith("\n"+summary)){
     state.longTerm = [state.longTerm,summary].filter(Boolean).join("\n").slice(-4000);
   }
   state.memory = (state.memory||[]).slice(-20);
@@ -2099,6 +2100,7 @@ async function aiTurn(choice,retry=null){
     }
     ensureEconomy(nextState);
     ensureAvatars(nextState);
+    rememberWitnessedEvents(nextState,nextTurn,observedFacts);
     compactLongRunState(nextState);
     nextState.log = [...previous.log,...entries.map(e=>e.turn===undefined ? {...e,turn:nextTurn} : e)].slice(-120);
     // 物品已在本地结算，提示只对紧接着的这一幕有效。

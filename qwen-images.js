@@ -14,11 +14,11 @@ function createQwenImages({ secret, sendJSON, readBody }) {
   const jobs = new Map();
   let submitting = false;
 
-  function upstream(path, options) {
-    return fetch(comfy + path, { ...options, redirect: "error", signal: AbortSignal.timeout(12000) });
+  function upstream(path, options, timeoutMs = 12000) {
+    return fetch(comfy + path, { ...options, redirect: "error", signal: AbortSignal.timeout(timeoutMs) });
   }
   async function history(id) {
-    const response = await upstream("/history/" + id);
+    const response = await upstream("/history/" + id, undefined, 90000);
     if (!response.ok) throw new Error("ComfyUI history unavailable");
     const result = await response.json();
     return result[id];
@@ -114,7 +114,7 @@ function createQwenImages({ secret, sendJSON, readBody }) {
           return sendJSON(res, 502, { error: "ComfyUI 生成失败" + (reason ? " · " + reason : "") });
         }
         const query = new URLSearchParams({ filename: image.filename, type: "output", subfolder: image.subfolder || "" });
-        const response = await upstream("/view?" + query);
+        const response = await upstream("/view?" + query, undefined, 90000);
         if (!response.ok || !response.body) return sendJSON(res, 502, { error: "无法读取生成图" });
         res.writeHead(200, { "Content-Type": "image/png", "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" });
         return await pipeline(Readable.fromWeb(response.body), res);

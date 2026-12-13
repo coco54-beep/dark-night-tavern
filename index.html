@@ -26,6 +26,7 @@
       <button class="icon-btn" id="btn-side" aria-label="故事侧栏" aria-controls="story-side" title="故事侧栏">☰</button>
       <button class="icon-btn" id="btn-undo" aria-label="撤销上一步剧情" title="没有可撤销的剧情" disabled>↩️</button>
       <button class="icon-btn" id="btn-scene-img" aria-label="生成当前场景配图" title="为当前剧情点生成一张配图（按一次生一次）">🖼</button>
+      <button class="icon-btn" id="btn-skip-scene" aria-label="跳过当前场景" title="跳过当前场景，直接进入下一场">⏭</button>
       <button class="icon-btn" id="btn-menu" aria-label="返回酒馆首页" title="返回酒馆首页">🏠</button>
     </div>
     <div class="title"><span id="story-title">暗夜酒馆</span></div>
@@ -87,7 +88,17 @@
 <script src="js/data.js"></script>
 <script src="js/timeline.js"></script>
 <script src="js/db.js"></script>
-<script src="js/engine.js"></script>
+<script src="js/engine/time.js"></script>
+<script src="js/engine/llm.js"></script>
+<script src="js/engine/rules.js"></script>
+<script src="js/engine/story.js"></script>
+<script src="js/engine/combat.js"></script>
+<script src="js/engine/cast.js"></script>
+<script src="js/engine/economy.js"></script>
+<script src="js/engine/scene.js"></script>
+<script src="js/engine/prompt.js"></script>
+<script src="js/engine/ui.js"></script>
+<script src="js/npc-plans.js"></script>
 <script src="js/genre-systems.js"></script>
 <script src="js/turn.js"></script>
 <script src="js/voice.js"></script>

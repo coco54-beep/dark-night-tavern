@@ -256,7 +256,7 @@ function tavernKeywordScore(text, event){
   const t = String(text||"");
   const hay = [event.summary,event.place,(event.participants||[]).join(" "),event.kind].filter(Boolean).join(" ");
   let score = 0;
-  for(const kw of ["屋顶","修","答应","承诺","欠","人情","约定","任务","线索","证据","钥匙","账","药","伤","救","帮","婚","爱","背叛","仇","船","货"]){
+  for(const kw of ["屋顶","修","答应","承诺","欠","人情","约定","任务","线索","证据","钥匙","暗号","路引","账","药","伤","救","帮","婚","爱","背叛","仇","船","货"]){
     if(hay.includes(kw) && t.includes(kw)) score += 2;
   }
   for(const name of (event.participants||[])) if(name && t.includes(name)) score += 3;
@@ -293,6 +293,16 @@ function relevantCommitments(state,names,action){
       +"（知情："+knownBy.join("、")+"）");
 }
 
+// 随存档保留亲历事实。旁白和无知情名单的旧摘要不参与角色召回。
+function rememberWitnessedEvents(state,turn,facts){
+  const recent = Array.isArray(state.witnessedEvents) ? state.witnessedEvents.slice(-96) : [];
+  for(const {text,knownBy} of facts){
+    if(!text || !Array.isArray(knownBy) || !knownBy.some(n=>n && n!=="玩家")) continue;
+    recent.push({turn,timelineId:state.timelineId||"main",summary:text.slice(0,170),knownBy:[...new Set(knownBy)]});
+  }
+  state.witnessedEvents = recent.slice(-96);
+}
+
 async function retrieveRelevantMemory(state, action="",target=""){
   if(!state || !state.ai) return "";
   await memoryWriteQueue;
@@ -307,7 +317,8 @@ async function retrieveRelevantMemory(state, action="",target=""){
     && e.knownBy.some(n=>n!=="玩家" && names.has(n));
   const queryVecs = await embedTexts([queryText],1200);
   const queryVec = queryVecs && queryVecs[0];
-  const scored = await tavernDbRankedEvents(worldId,visible,e=>{
+  const limit = memoryFirstForState(state) ? 14 : 10;
+  const scoreEvent = e=>{
     let score = (e.importance||2)*2;
     if(e.status==="open") score += 3;
     if((e.participants||[]).some(n=>names.has(n))) score += 4;
@@ -317,16 +328,30 @@ async function retrieveRelevantMemory(state, action="",target=""){
       score += Math.round(Math.max(0,cosineSimilarity(queryVec,e.vector))*30);
     }
     return score;
-  },memoryFirstForState(state) ? 14 : 10);
+  };
+  const scored = await tavernDbRankedEvents(worldId,visible,scoreEvent,limit);
+  const saved = Array.isArray(state.witnessedEvents) ? state.witnessedEvents.slice(-96) : [];
+  for(const event of saved){
+    if(!visible(event) || typeof event.summary!=="string") continue;
+    const e = {...event,participants:event.knownBy.filter(n=>n!=="玩家"),
+      importance:tavernImportance(event.summary),status:tavernIsOpen(event.summary)?"open":"closed"};
+    scored.push({e,score:scoreEvent(e)});
+  }
+  scored.sort((a,b)=>b.score-a.score || b.e.turn-a.e.turn);
   const maxLen = memoryFirstForState(state) ? 2200 : 1600;
   const lines = commitments.length ? ["【先找回相关旧承诺】"+commitments.join("\n")] : [];
   let length = lines.join("\n").length;
   const header = "【按知情人召回的往事】只让名单里的角色表现知道。";
   let hasEvents = false;
+  const seen = new Set();
   for(const {e} of scored){
+    if(seen.size>=limit) break;
+    const key = JSON.stringify([[...e.knownBy].sort(),String(e.summary||"").slice(0,170)]);
+    if(seen.has(key)) continue;
     const line = "- 第"+e.turn+"幕（知情："+e.knownBy.join("、")+"）："+String(e.summary||"").slice(0,170);
     if(length+line.length+(hasEvents ? 1 : header.length+2)>maxLen) continue;
     if(!hasEvents){ lines.push(header); length+=header.length+1; hasEvents=true; }
+    seen.add(key);
     lines.push(line);
     length+=line.length+1;
   }
