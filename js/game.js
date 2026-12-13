@@ -1498,21 +1498,30 @@ async function showTitle(){
     seenBooks.add(key);
     return true;
   });
+  const bookTurns = new Map();
+  for(const w of journeys){
+    const id = w.bookId || w.builtinId;
+    if(id && w.turn>0 && !bookTurns.has(id)) bookTurns.set(id,w.finished ? "已完结" : "第 "+w.turn+" 幕");
+  }
+  const bookMark = id=>bookTurns.has(id) ? '<span class="book-progress">'+bookTurns.get(id)+'</span>' : "";
   const userBookCells = userBooks.map(w=>`
     <div class="builtin-cell">
       <button class="user-book" data-id="${escapeHtml(w.id)}" data-collection="我的导入">
         <span class="b-name">${escapeHtml(w.name)}</span>
-        <span class="b-author">${w.source==="paste"?"我粘贴的":"我导入的"} · 选起点进入剧本</span>
+        <span class="b-author">${w.source==="paste"?"我粘贴的":"我导入的"}</span>${bookMark(w.id)}
       </button>
       <button class="builtin-ren" data-id="${escapeHtml(w.id)}" data-name="${escapeHtml(w.name)}" aria-label="重命名 ${escapeHtml(w.name)}">✎</button>
       <button class="builtin-del book-del" data-id="${escapeHtml(w.id)}" data-title="${escapeHtml(w.name)}" aria-label="删除 ${escapeHtml(w.name)}">✕</button>
     </div>`).join("");
-  const library = isLoggedIn() && (builtins.length || userBooks.length) ? `
-    <details class="library">
+  const library = isLoggedIn() && (builtins.length || userBooks.length || hiddenCount) ? `
+    <details class="library novel-shelf" open>
       <summary>小说剧本 <span>${builtins.length + userBooks.length} 部作品${hiddenCount ? " · 已隐藏 "+hiddenCount+" 本" : ""}</span></summary>
       ${(builtins.length || userBooks.length) ? `
       <label for="builtin-search" class="sr-only">搜索小说或作者</label>
-      <input class="library-search" type="search" id="builtin-search" placeholder="搜索书名或作者">
+      <div class="shelf-filters">
+        <input class="library-search" type="search" id="builtin-search" placeholder="搜索书名或作者">
+        <select id="book-collection" aria-label="筛选书籍合集"><option value="">全部合集</option></select>
+      </div>
       <div class="builtin-grid" id="builtin-grid">
         ${builtins.map(b=>{
           const name = bookDisplayTitle(b.id,b.title);
@@ -1520,7 +1529,7 @@ async function showTitle(){
           <div class="builtin-cell">
             <button class="builtin-item" data-id="${escapeHtml(b.id)}" data-collection="${escapeHtml(b.collection||"其他书目")}">
               <span class="b-name">${escapeHtml(name)}</span>
-              <span class="b-author">${escapeHtml(b.author||"佚名")} · ${b.illustrated ? "改编剧本" : "选起点进入剧本"}</span>
+              <span class="b-author">${escapeHtml(b.author||"佚名")}${b.illustrated ? " · 改编" : ""}</span>${bookMark(b.id)}
             </button>
             <button class="builtin-ren" data-id="${escapeHtml(b.id)}" data-name="${escapeHtml(name)}" data-builtin="1" aria-label="重命名 ${escapeHtml(name)}">✎</button>
             <button class="builtin-del" data-id="${escapeHtml(b.id)}" data-title="${escapeHtml(name)}" aria-label="从书库移除 ${escapeHtml(name)}">✕</button>
@@ -1556,23 +1565,23 @@ async function showTitle(){
       </div>
     </details>` : "";
   card.innerHTML = `
-    <div class="home">
+    <div class="home tavern-home">
       <header class="home-header">
-        <h1>暗夜酒馆</h1>
+        <div class="tavern-brand"><span aria-hidden="true">THE NIGHT TAVERN</span><h1>暗夜酒馆</h1></div>
         ${isLoggedIn()
-          ? '<div class="home-tools home-tools-top"><button class="logout-btn" id="btn-settings">设置</button></div>'
+          ? '<div class="home-tools home-tools-top"><button class="logout-btn" id="btn-settings"><span aria-hidden="true">⚙</span> 设置</button></div>'
           : '<div class="home-account"><button class="logout-btn" id="btn-login">登录酒馆</button></div>'}
       </header>
       <p class="form-note menu-note" id="menu-note" role="status"></p>
-      <div class="home-layout">
+      <div class="home-layout${library ? "" : " no-library"}">
         <div class="home-column">
           ${canReturn ? '<button class="big-btn" id="btn-return">返回当前故事'+(S.worldName ? '<small>'+escapeHtml(S.worldName)+'</small>' : '')+'</button>' :
             latest ? '<button class="big-btn" id="btn-continue">继续旅途 <small>'+escapeHtml(latest.name)+'</small></button>' : ''}
           <section class="home-section" aria-labelledby="home-start-title">
             <h2 id="home-start-title">开始故事</h2>
-            ${isLoggedIn() ? '<button class="big-btn '+(canReturn||latest?'ghost':'')+'" id="btn-ai">开启新的 AI 剧本</button>' : ''}
+            ${isLoggedIn() ? '<button class="big-btn '+(canReturn||latest?'ghost':'')+'" id="btn-ai">开启新的 AI 剧本<small>选择世界、身份与故事起点</small></button>' : ''}
             <button class="big-btn ghost" id="btn-paste">粘贴文字开始故事</button>
-            ${isLoggedIn() ? '<button class="big-btn ghost" id="btn-import">导入文件到书架</button><input type="file" id="file-input" accept=".txt,.md,.markdown,text/plain,text/markdown" hidden>' : ''}
+            ${isLoggedIn() ? '<button class="big-btn ghost" id="btn-import">导入文件到书架<small>TXT · Markdown</small></button><input type="file" id="file-input" accept=".txt,.md,.markdown,text/plain,text/markdown" hidden>' : ''}
           </section>
           ${shelf}
         </div>
@@ -1710,20 +1719,26 @@ async function showTitle(){
     const normalize = text=>text.normalize("NFKC").toLowerCase().replace(/\s+/g,"");
     const items = [...card.querySelectorAll(".builtin-item,.user-book")].map(btn=>({
       cell:btn.closest(".builtin-cell") || btn,
-      text:normalize(btn.textContent)
+      collection:btn.dataset.collection,
+      text:normalize(btn.querySelector(".b-name").textContent+" "+btn.querySelector(".b-author").textContent)
     }));
+    const collection = $("book-collection");
+    const groups = new Set(items.map(item=>item.collection));
+    for(const name of groups) collection.add(new Option(name,name));
+    collection.hidden = groups.size<2;
     const empty = $("search-empty");
     const filterBooks = ()=>{
       const terms = search.value.trim().split(/\s+/).map(normalize);
       let count = 0;
-      for(const {cell,text} of items){
-        const match = terms.every(term=>text.includes(term));
+      for(const {cell,text,collection:group} of items){
+        const match = (!collection.value || collection.value===group) && terms.every(term=>text.includes(term));
         if(cell.hidden===match) cell.hidden = !match;
         if(match) count++;
       }
       empty.hidden = count!==0;
+      $("builtin-grid").scrollTop = 0;
     };
-    search.oninput = filterBooks;
+    search.oninput = collection.onchange = filterBooks;
     card.querySelectorAll(".builtin-item").forEach(btn=>{
       btn.onclick = ()=>menuAction(async ()=>{
         const full = await readBuiltinBook(btn.dataset.id);

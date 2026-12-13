@@ -4,6 +4,8 @@ SRC="$(cd -- "$(dirname -- "$0")" && pwd)"
 cd "$SRC/apk/android"
 for d in "$SRC/apk/android/app/src/main/assets/public" "$SRC/apk/www"; do
   mkdir -p "$d/js" "$d/vendor" "$d/models"
+  mkdir -p "$d/avatars"
+  cp "$SRC/avatars/tavern_night.png" "$d/avatars/"
   cp "$SRC/index.html" "$d/index.html"
   cp "$SRC/styles.css" "$d/styles.css"
   cp -R "$SRC/js/." "$d/js/"

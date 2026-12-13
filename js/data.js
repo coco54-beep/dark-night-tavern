@@ -1249,6 +1249,10 @@ function refreshSide(){
     const title = S.worldName || (S.genre ? S.genre + "剧本" : "暗夜酒馆");
     const reputation = localReputation(S);
     const memories = S.memory.slice(-8);
+    const attributeRows = values=>Object.entries(START_ATTR_LABELS).map(([key,label])=>{
+      const value = clamp(Number(values[key]??50)||0,0,100);
+      return '<div class="attribute-row"><span>'+label+'</span><progress max="100" value="'+value+'" aria-label="'+label+'"></progress><b>'+value+'</b><small>'+escapeHtml(attrLabel(value))+'</small></div>';
+    }).join("");
     const row = (label,value)=>value ? '<div class="qd"><b>'+escapeHtml(label)+' · </b>'+escapeHtml(value)+'</div>' : "";
     const card = (heading,content)=>'<div class="quest-item"><div class="qt">'+escapeHtml(heading)+'</div>'+content+'</div>';
     const itemCardsHtml = S.items.length
@@ -1433,12 +1437,7 @@ function refreshSide(){
             +row("欲望",DRIVE_KEYS.map(k=>DRIVE_META[k].label+" "+(S.desires?.[k]??0)).join(" · "))
             +((S.debt||0)>0 ? row("欠债",S.debt+" "+curName(S)) : "")
             +(career ? row("处境",career.standing) : ""))
-          + card("属性",
-            row("智商",(S.iq??50)+"（"+attrLabel(S.iq??50)+"）")
-            +row("体质",(S.physique??50)+"（"+attrLabel(S.physique??50)+"）")
-            +row("魅力",(S.charm??50)+"（"+attrLabel(S.charm??50)+"）")
-            +row("意志",(S.willpower??50)+"（"+attrLabel(S.willpower??50)+"）")
-            +row("敏捷",(S.agility??50)+"（"+attrLabel(S.agility??50)+"）"))
+          + card("属性",attributeRows(S))
           + combatHtml
           + (combatProfileFor(S)?.id==="wuxia" ? card("修习进度",row("修习",martialTrainingText(S))) : "")
           + card("技能",
@@ -1475,11 +1474,7 @@ function refreshSide(){
           : (avatarFile
             ? '<img class="npc-avatar" src="avatars/'+encodeURIComponent(avatarFile)+'" alt="" loading="lazy" decoding="async">'
             : '<div class="npc-avatar npc-avatar-fallback">'+escapeHtml(String(c.name).slice(0,1))+'</div>');
-        const attrs = c.attrs ? row("智商",(c.attrs.iq??50)+"（"+attrLabel(c.attrs.iq??50)+"）")
-          +row("体质",(c.attrs.physique??50)+"（"+attrLabel(c.attrs.physique??50)+"）")
-          +row("魅力",(c.attrs.charm??50)+"（"+attrLabel(c.attrs.charm??50)+"）")
-          +row("意志",(c.attrs.willpower??50)+"（"+attrLabel(c.attrs.willpower??50)+"）")
-          +row("敏捷",(c.attrs.agility??50)+"（"+attrLabel(c.attrs.agility??50)+"）") : "";
+        const attrs = c.attrs ? attributeRows(c.attrs) : "";
         const combat = c.combat ? row("武力",String(c.combat.power||0))
           +row("内力",(c.combat.energy||0)+"/"+(c.combat.energyMax||0))
           +row("绝技",(c.combat.techniques||[]).map(t=>t.name).join("、")||"无") : "";
